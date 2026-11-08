@@ -23,7 +23,7 @@
   },
   "sandbox": {
     "$comment": "Sandbox pilot, one week from 2026-10-31 (ac, asks a1030-20). Bash only. Write paths beyond this repo: its worktrees; ~/.config/cchv (notes, release staging, sandbox log); the fleet cargo lock; cargo/rustup, uv and pnpm caches for builds; the installed distiller copy (reinstalled each release); the reconcile records. Excluded commands open raw TCP (NATS, pg1), which the sandbox cannot proxy: agent-bell and cchv's three narrow wrappers (bell, pg1q read-only, relay-peek). Tailnet hosts are NOT listed here (public fork): the pilot launch file adds them with strictAllowlist. Blocked calls are logged by .claude/hooks/sandbox-log.py.",
-    "enabled": true,
+    "enabled": false,
     "allowUnsandboxedCommands": false,
     "excludedCommands": [
       "agent-bell:*",
