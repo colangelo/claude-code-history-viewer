@@ -60,6 +60,7 @@ pub struct AppState {
     pub origin_refusals: crate::origin_guard::Refusals,
     /// Requests by credential kind and failed checks (hub-read-needs-credential D1, D4).
     pub auth_stats: crate::auth_stats::Shared,
+    pub journal: Arc<crate::config::JournalConfig>,
 }
 
 impl AppState {
@@ -86,6 +87,7 @@ impl AppState {
             cors_origins: Arc::new(Vec::new()),
             origin_refusals: crate::origin_guard::Refusals::default(),
             auth_stats: crate::auth_stats::Shared::default(),
+            journal: Arc::new(crate::config::JournalConfig::default()),
         }
     }
 
@@ -108,11 +110,17 @@ impl AppState {
         .with_client_readers(config.client_reader_map())
         .with_public_origins(config.public_origins.clone())
         .with_cors_origins(config.cors_origins.clone())
+        .with_journal(config.journal.clone())
         // `run()` swaps in the hub's file key; a test hub keeps a random one.
         .with_logins(crate::login::Logins::new(
             crate::login::random_key(),
             config.login_eligible(),
         )))
+    }
+
+    pub fn with_journal(mut self, journal: crate::config::JournalConfig) -> Self {
+        self.journal = Arc::new(journal);
+        self
     }
 
     /// The browser-login side (builder-style, same reason).

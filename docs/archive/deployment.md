@@ -3095,9 +3095,13 @@ equivalently.
     remains only as a bao/DNS-flake fallback, no longer the load-bearing path.
   - `op read` is the attended-only fallback (skipped under launchd,
     `CCHV_NONINTERACTIVE=1`, so it can't storm Touch-ID).
-- **Forward mode** (the launchd default) only processes groups newer than
-  `--horizon-days` (7). **Backfill is deliberate and bounded** — never
-  automatic:
+- **Forward mode** (the launchd default) processes groups newer than
+  `--horizon-days` (7). It reads pages of 50 groups until pending is empty,
+  a batch makes no progress, or `--budget-secs` expires (default 2700).
+  The budget prevents a new group from starting after the deadline. A group
+  already running can finish after it. `--limit` sets the forward page size.
+  Backfill and dry run keep one bounded page.
+  **Backfill is deliberate and bounded**, never automatic:
 
   ```bash
   # newest-first, resumable; re-run to continue where the last chunk stopped
@@ -3248,8 +3252,10 @@ equivalently.
   witness. The cheap-model instinct points at precisely the wrong one.
 - **Monitoring** (`distiller-self-healing`): `GET /v1/healthz/journal`
   (unauthenticated, Gatus-shaped like `/v1/healthz/ingest`) is **503** when a
-  closed logical day *within the forward horizon* still has pending groups whose
-  latest data arrived more than `grace_secs` ago (default 7200), else **200**.
+  closed logical day *within the forward horizon* still has eligible pending
+  groups whose latest data arrived more than `grace_secs` ago (default 7200),
+  else **200**. Excluded paths, undrainable client groups, and a recorded pause
+  are handled as described below.
   Two query params keep the policy in Gatus, no hub redeploy: `grace_secs` (how
   long undrained work may sit) and `within_days` (default 7 — matches
   `--horizon-days`; **essential**, since the archive holds hundreds of
@@ -3259,6 +3265,42 @@ equivalently.
   cannot. Relay a `cchv-journal` Gatus check to infra alongside the ingest ones.
   (Those are `cchv-ingest-m4m` and `cchv-ingest-mbm5` since infra `39d277a`,
   2026-08-24 — the single `cchv-ingest` no longer exists; see §2c.)
+
+  **Journal exclusions** apply to both `GET /v1/journal/pending` and this
+  check. The built-in roots are `/tmp/*`, `/private/tmp/*`, and
+  `/private/var/folders/*`. The hub adds configured patterns to those defaults:
+
+  ```toml
+  [journal]
+  home = "/home/operator"
+  exclude_paths = ["~/.local/state/scratch/*"]
+  ```
+
+  Patterns are absolute paths or start with `~/`. The latter requires an
+  absolute `home`. `*` matches any characters, including `/`. SQL wildcard
+  characters `%` and `_` are literal. Invalid patterns and unknown journal
+  settings prevent startup.
+
+  **Client groups** remain in the counts as `client_undistilled`, and each
+  group has a `client` flag. They contribute to a stale verdict only when
+  `client_groups_page` is true: client scope is not enforcing, or at least one
+  client reader is configured. Paths remain limited to authorized readers.
+
+  **A deliberate pause** is recorded with:
+
+  ```bash
+  cchv-distill --pause --reason "maintenance"
+  ```
+
+  The command posts one tick without reading pending or resolving model
+  credentials. It does not unload the scheduled job. While
+  the newest tick is `paused`, health returns 200 with `status: "paused"`,
+  `paused_reason`, and `paused_since`, even if work is stale or tick age is
+  overdue. A later forward or backfill tick clears the pause. Pause ticks
+  count toward `ticks_last_24h`. The reason is visible without authentication:
+  use generic operational text, never credentials or project names.
+  An older hub that refuses pause ticks makes the command exit nonzero.
+  Deploy the hub migration before installing the new distiller.
 
   **Two things the 503 does not tell you, and how to read it anyway.**
 

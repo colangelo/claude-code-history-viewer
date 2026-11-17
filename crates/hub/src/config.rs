@@ -55,6 +55,8 @@ pub struct HubConfig {
     /// so an existing `hub.toml` keeps running untouched.
     #[serde(default)]
     pub stats_mirror: MirrorConfig,
+    #[serde(default)]
+    pub journal: JournalConfig,
     /// Credential-shape detection at ingest (Gitea #34). Every rule always
     /// DETECTS and records a finding; only the rules listed here also REPLACE
     /// the value before it is stored. Empty (the default) = flag-only.
@@ -94,6 +96,71 @@ impl HubConfig {
                 .map(PathBuf::from)
                 .and_then(|p| p.parent().map(|d| d.join("hub-login.key")))
         })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "JournalConfigInput")]
+pub struct JournalConfig {
+    pub(crate) exclude_patterns: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalConfigInput {
+    #[serde(default)]
+    exclude_paths: Vec<String>,
+    home: Option<String>,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            exclude_patterns: ["/tmp/%", "/private/tmp/%", "/private/var/folders/%"]
+                .map(str::to_string)
+                .to_vec(),
+        }
+    }
+}
+
+impl TryFrom<JournalConfigInput> for JournalConfig {
+    type Error = String;
+
+    fn try_from(input: JournalConfigInput) -> Result<Self, Self::Error> {
+        if input
+            .home
+            .as_ref()
+            .is_some_and(|home| !home.starts_with('/'))
+        {
+            return Err("[journal] home must be an absolute path".into());
+        }
+        let mut config = Self::default();
+        for pattern in input.exclude_paths {
+            let expanded = if let Some(suffix) = pattern.strip_prefix("~/") {
+                let home = input
+                    .home
+                    .as_deref()
+                    .ok_or("[journal] exclude_paths using ~/ require home")?;
+                format!("{}/{suffix}", home.trim_end_matches('/'))
+            } else if pattern.starts_with('/') {
+                pattern
+            } else {
+                return Err("[journal] exclude_paths must be absolute or start with ~/".into());
+            };
+            let mut like = String::with_capacity(expanded.len());
+            for ch in expanded.chars() {
+                match ch {
+                    '*' => like.push('%'),
+                    '\\' | '%' | '_' => {
+                        like.push('\\');
+                        like.push(ch);
+                    }
+                    _ => like.push(ch),
+                }
+            }
+            config.exclude_patterns.push(like);
+        }
+        Ok(config)
     }
 }
 
@@ -378,6 +445,7 @@ impl HubConfig {
             },
             // Env-configured hubs are flag-only; redact mode needs `hub.toml`.
             redaction: RedactionConfig::default(),
+            journal: JournalConfig::default(),
             // Client scope needs `hub.toml`.
             client_scope: None,
             client_readers: Vec::new(),
@@ -567,6 +635,43 @@ mod tests {
     use super::*;
 
     const ID: &str = "7ac7e806-c4df-4a25-9151-b25ee1a9d636";
+
+    #[test]
+    fn journal_refuses_invalid_exclusions_at_config_load() {
+        for journal in [
+            "exclude_paths = ['']",
+            "exclude_paths = ['relative/*']",
+            "exclude_paths = ['~/scratch/*']",
+            "exclude_paths = ['~/scratch/*']\nhome = 'relative'",
+            "excluded_paths = ['/scratch/*']",
+        ] {
+            assert!(
+                parse(&format!("[journal]\n{journal}")).is_err(),
+                "{journal}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_defaults_and_compiled_patterns_keep_literal_sql_wildcards() {
+        let defaults = parse("").unwrap().journal.exclude_patterns;
+        assert_eq!(
+            defaults,
+            ["/tmp/%", "/private/tmp/%", "/private/var/folders/%"]
+        );
+        let config = parse(
+            r"[journal]
+                home = '/home/test'
+                exclude_paths = ['~/scratch_*/a%b\c', '/w/more/*']
+            ",
+        )
+        .unwrap();
+        assert_eq!(&config.journal.exclude_patterns[..3], defaults);
+        assert_eq!(
+            &config.journal.exclude_patterns[3..],
+            [r"/home/test/scratch\_%/a\%b\\c", "/w/more/%"]
+        );
+    }
 
     #[test]
     fn token_entries_default_to_full_scope() {

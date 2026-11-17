@@ -291,6 +291,7 @@ pub struct JournalStaleGroup {
     /// last *arrived in the archive* (ingest time), not when it was authored.
     pub latest_arrival: DateTime<Utc>,
     pub stale: bool,
+    pub client: bool,
 }
 
 /// Raw row from the pending-group-with-arrival query; `stale` is derived in
@@ -301,23 +302,29 @@ struct JournalGroupRow {
     project_path: String,
     latest_arrival: DateTime<Utc>,
     path_visible: bool,
+    is_client: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct JournalHealthResponse {
-    /// `ok` · `stale` (in-window groups undrained past grace) · `no_tick` (no
-    /// distiller tick within `max_tick_age_secs`, only reachable when that param
-    /// is supplied).
+    /// `ok`, `stale`, `no_tick` (when a tick-age budget is supplied), or
+    /// `paused` while the newest tick records a deliberate pause.
     pub status: &'static str,
     pub grace_secs: i64,
     pub within_days: i32,
+    pub client_undistilled: usize,
+    pub client_groups_page: bool,
     /// When a distiller last told us it ran. `null` until one does — either
     /// because none has, or because the deployed distiller predates
     /// `POST /v1/journal/ticks`.
     pub last_tick_at: Option<DateTime<Utc>>,
     pub last_tick_age_secs: Option<i64>,
-    /// `forward` (the scheduled job) or `backfill` (a hand-run historical pass).
+    /// `forward`, `backfill`, or an operator-recorded `paused` tick.
     pub last_tick_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_since: Option<DateTime<Utc>>,
     /// Groups that tick found pending when it started — the size of its work
     /// list, not of the work it finished.
     pub last_tick_groups_pending: Option<i32>,
@@ -369,6 +376,7 @@ pub struct JournalHealthResponse {
 struct TickSummary {
     last_tick_at: Option<DateTime<Utc>>,
     last_tick_mode: Option<String>,
+    last_tick_reason: Option<String>,
     last_tick_groups_pending: Option<i32>,
     last_tick_distiller_version: Option<String>,
     last_tick_distiller_blob: Option<String>,
@@ -534,11 +542,14 @@ pub async fn healthz_journal(
             GROUP BY entry_date, project_path
         )
         SELECT g.entry_date, g.project_path, g.latest_arrival,
-               {path_visible} AS path_visible
+               {path_visible} AS path_visible,
+               EXISTS (SELECT 1 FROM sessions cs
+                       WHERE cs.id = ANY(g.session_ids)
+                         AND coalesce(cs.client_class, 'none') <> 'none') AS is_client
         FROM grp g
         LEFT JOIN journal_entries j
             ON j.entry_date = g.entry_date AND j.project_path = g.project_path
-        WHERE j.id IS NULL
+        WHERE (j.id IS NULL
            OR j.session_ids IS DISTINCT FROM g.session_ids
            OR EXISTS (
                 SELECT 1
@@ -549,14 +560,17 @@ pub async fn healthz_journal(
                   AND m."timestamp" <  ((g.entry_date + 1
                         + make_interval(hours => $1::int)) AT TIME ZONE 'UTC')
                   AND m.ingest_xid IS NOT NULL
-                  AND NOT pg_visible_in_snapshot(m.ingest_xid, j.generated_snapshot))
+                  AND NOT pg_visible_in_snapshot(m.ingest_xid, j.generated_snapshot)))
+          {exclusions}
         ORDER BY g.entry_date DESC, g.project_path DESC
         "#,
         session_days = crate::journal::SESSION_DAYS_CTE,
         path_visible = path_visible,
+        exclusions = crate::journal::exclusion_clause(3),
     ))
     .bind(day_start_hour)
     .bind(horizon_from)
+    .bind(&state.journal.exclude_patterns)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -573,6 +587,7 @@ pub async fn healthz_journal(
         r"
         SELECT t.tick_at           AS last_tick_at,
                t.mode              AS last_tick_mode,
+               t.reason            AS last_tick_reason,
                t.groups_pending    AS last_tick_groups_pending,
                t.distiller_version AS last_tick_distiller_version,
                t.distiller_blob    AS last_tick_distiller_blob,
@@ -581,9 +596,9 @@ pub async fn healthz_journal(
                    AS ticks_last_24h
         FROM (SELECT 1) AS base
         LEFT JOIN LATERAL (
-            SELECT tick_at, mode, groups_pending, distiller_version, distiller_blob
+            SELECT tick_at, mode, reason, groups_pending, distiller_version, distiller_blob
             FROM distiller_ticks
-            ORDER BY tick_at DESC
+            ORDER BY tick_at DESC, id DESC
             LIMIT 1
         ) t ON true
         ",
@@ -593,17 +608,25 @@ pub async fn healthz_journal(
 
     let now = Utc::now();
     let threshold = chrono::Duration::seconds(grace_secs);
+    let client_groups_page = !state
+        .client_scope
+        .as_ref()
+        .is_some_and(|scope| scope.enforcing())
+        || !state.client_readers.is_empty();
     let mut any_stale = false;
+    let mut client_undistilled = 0;
     let groups = rows
         .into_iter()
         .map(|r| {
             let stale = now - r.latest_arrival > threshold;
-            any_stale |= stale;
+            any_stale |= stale && (!r.is_client || client_groups_page);
+            client_undistilled += usize::from(r.is_client);
             JournalStaleGroup {
                 entry_date: r.entry_date,
                 project_path: r.path_visible.then_some(r.project_path),
                 latest_arrival: r.latest_arrival,
                 stale,
+                client: r.is_client,
             }
         })
         .collect();
@@ -619,16 +642,17 @@ pub async fn healthz_journal(
         Some(age) => age > limit,
     });
 
-    // `no_tick` outranks `stale`: when both hold, the absent tick is the cause
-    // and the undrained groups are its symptom.
-    let status = if tick_overdue {
+    let paused = ticks.last_tick_mode.as_deref() == Some("paused");
+    let status = if paused {
+        "paused"
+    } else if tick_overdue {
         "no_tick"
     } else if any_stale {
         "stale"
     } else {
         "ok"
     };
-    let code = if status == "ok" {
+    let code = if matches!(status, "ok" | "paused") {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -639,9 +663,13 @@ pub async fn healthz_journal(
             status,
             grace_secs,
             within_days,
+            client_undistilled,
+            client_groups_page,
             last_tick_at: ticks.last_tick_at,
             last_tick_age_secs,
             last_tick_mode: ticks.last_tick_mode,
+            paused_reason: if paused { ticks.last_tick_reason } else { None },
+            paused_since: if paused { ticks.last_tick_at } else { None },
             last_tick_groups_pending: ticks.last_tick_groups_pending,
             ticks_last_24h: ticks.ticks_last_24h,
             max_tick_age_secs,

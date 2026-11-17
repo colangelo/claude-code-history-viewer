@@ -238,6 +238,10 @@ pub struct PendingGroup {
     pub client_scope: Option<String>,
 }
 
+pub(crate) fn exclusion_clause(bind_index: usize) -> String {
+    format!("AND NOT (g.project_path LIKE ANY(${bind_index}::text[]))")
+}
+
 fn parse_date(s: Option<&str>, which: &str) -> Result<Option<NaiveDate>, HubError> {
     match s {
         None => Ok(None),
@@ -330,9 +334,11 @@ pub async fn pending(
                       AND NOT pg_visible_in_snapshot(
                                 m.ingest_xid, j.generated_snapshot)))
           AND {visible}
+          {exclusions}
         ORDER BY g.entry_date DESC, g.project_path DESC
         LIMIT $3
-        "#
+        "#,
+        exclusions = exclusion_clause(6),
     ))
     .bind(DAY_START_HOUR)
     .bind(from)
@@ -344,6 +350,7 @@ pub async fn pending(
             .as_ref()
             .and_then(|c| c.snapshot().generation().map(str::to_string)),
     )
+    .bind(&state.journal.exclude_patterns)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -696,8 +703,7 @@ const TICK_RETENTION_DAYS: i64 = 30;
 /// A distiller announcing that it ran.
 #[derive(Debug, Deserialize)]
 pub struct TickPayload {
-    /// `forward` (the scheduled job) or `backfill` (an operator's bounded
-    /// historical run).
+    /// `forward`, `backfill`, or `paused` with a reason.
     pub mode: String,
     /// Groups the tick found pending. Recorded before any LLM call, so it is the
     /// size of the work list — not of the work completed.
@@ -716,6 +722,8 @@ pub struct TickPayload {
     /// malformed identity is worse than none — it reads as one.
     #[serde(default)]
     pub distiller_blob: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 fn is_git_blob_id(s: &str) -> bool {
@@ -743,11 +751,26 @@ pub async fn record_tick(
     State(state): State<AppState>,
     Json(payload): Json<TickPayload>,
 ) -> Result<Json<serde_json::Value>, HubError> {
-    if !matches!(payload.mode.as_str(), "forward" | "backfill") {
+    if !matches!(payload.mode.as_str(), "forward" | "backfill" | "paused") {
         return Err(HubError::BadRequest(format!(
-            "unknown mode `{}` (expected `forward` or `backfill`)",
+            "unknown mode `{}` (expected `forward`, `backfill`, or `paused`)",
             payload.mode
         )));
+    }
+    if payload.mode == "paused" {
+        if !payload
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty() && reason.chars().count() <= 500)
+        {
+            return Err(HubError::BadRequest(
+                "reason must contain 1 to 500 characters for paused mode".into(),
+            ));
+        }
+    } else if payload.reason.is_some() {
+        return Err(HubError::BadRequest(
+            "reason is only allowed for paused mode".into(),
+        ));
     }
     if payload.groups_pending < 0 {
         return Err(HubError::BadRequest(format!(
@@ -764,14 +787,15 @@ pub async fn record_tick(
     }
 
     let tick_at: DateTime<Utc> = sqlx::query_scalar(
-        r"INSERT INTO distiller_ticks (mode, groups_pending, distiller_version, distiller_blob)
-          VALUES ($1, $2, $3, $4)
+        r"INSERT INTO distiller_ticks (mode, groups_pending, distiller_version, distiller_blob, reason)
+          VALUES ($1, $2, $3, $4, $5)
           RETURNING tick_at",
     )
     .bind(&payload.mode)
     .bind(payload.groups_pending)
     .bind(&payload.distiller_version)
     .bind(&payload.distiller_blob)
+    .bind(&payload.reason)
     .fetch_one(&state.pool)
     .await?;
 
