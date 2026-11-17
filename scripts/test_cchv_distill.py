@@ -29,6 +29,7 @@ def _load():
     spec = importlib.util.spec_from_file_location(
         "cchv_distill", REPO / "scripts" / "cchv-distill.py"
     )
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     # Register BEFORE exec: `@dataclass` resolves its class's module out of
     # `sys.modules`, so a module executed while absent from it dies with an
@@ -273,8 +274,9 @@ def test_tick_record_states_its_mode_and_work_list_size() -> None:
     hub = FakeHub(url="http://stub", token="t")
     hub.post_tick("forward", 0)
     hub.post_tick("backfill", 12)
+    hub.post_tick("paused", 0, reason="maintenance")
 
-    assert [s["url"] for s in sent] == ["http://stub/v1/journal/ticks"] * 2
+    assert [s["url"] for s in sent] == ["http://stub/v1/journal/ticks"] * 3
     # #40: the record also says WHICH distiller copy ticked — the release its
     # script was cut at and the blob id of the file that ran — so the hub can
     # report it and a reader need not ssh in and `cmp`.
@@ -288,6 +290,13 @@ def test_tick_record_states_its_mode_and_work_list_size() -> None:
     assert sent[1]["body"] == {
         "mode": "backfill",
         "groups_pending": 12,
+        "distiller_version": d.DISTILL_VERSION,
+        "distiller_blob": blob,
+    }
+    assert sent[2]["body"] == {
+        "mode": "paused",
+        "groups_pending": 0,
+        "reason": "maintenance",
         "distiller_version": d.DISTILL_VERSION,
         "distiller_blob": blob,
     }
@@ -612,6 +621,128 @@ def test_direct_claude_call_strips_proxy_env_and_reports_model_usage(monkeypatch
     # B-1: a persisted print-mode session would re-archive the protected prompt.
     assert "--no-session-persistence" in seen["cmd"]
     assert "ANTHROPIC_BASE_URL" not in seen["env"] and "ANTHROPIC_AUTH_TOKEN" not in seen["env"]
+
+
+@pytest.fixture
+def health_run(monkeypatch):
+    def prepare(batches, *argv, failures=(), step_secs=0):
+        calls: dict = {"pending": [], "ticks": [], "processed": []}
+        remaining = iter(batches)
+        clock = [0.0]
+
+        class FakeHub:
+            def pending(self, from_date, limit):
+                calls["pending"].append((from_date, limit))
+                return next(remaining, [])
+
+            def post_tick(self, mode, groups_pending, reason=None):
+                calls["ticks"].append((mode, groups_pending, reason))
+
+        hub = FakeHub()
+        calls["hub"] = hub
+        monkeypatch.setattr(d, "Hub", lambda *a, **kw: hub)
+        monkeypatch.setattr(d, "resolve_token", lambda: "synthetic-test-token")
+        monkeypatch.setattr(d, "resolve_client_token", lambda: None)
+        monkeypatch.setattr(d, "load_routing", lambda *a, **kw: d.Routing(model="test"))
+        monkeypatch.setattr(d.time, "monotonic", lambda: clock[0])
+
+        def process(hub, group, llm, dry_run):
+            calls["processed"].append(group["id"])
+            clock[0] += step_secs
+            return group["id"] not in failures
+
+        monkeypatch.setattr(d, "process_group", process)
+        monkeypatch.setattr(sys, "argv", ["cchv-distill", "--backend", "claude", *argv])
+        return calls
+
+    return prepare
+
+
+def test_health_forward_drains_more_than_one_page_and_records_one_tick(health_run):
+    calls = health_run([[{"id": i} for i in range(50)],
+                        [{"id": i} for i in range(50, 85)], []])
+    assert d.main() == 0
+    assert calls["processed"] == list(range(85))
+    assert len(calls["pending"]) == 3
+    assert {limit for _, limit in calls["pending"]} == {50}
+    assert calls["ticks"] == [("forward", 50, None)]
+
+
+def test_health_forward_stops_when_a_batch_makes_no_progress(health_run):
+    calls = health_run([[{"id": 1}, {"id": 2}]], failures=(1, 2))
+    assert d.main() == 1
+    assert calls["processed"] == [1, 2]
+    assert len(calls["pending"]) == 1
+
+
+def test_health_forward_stops_before_starting_work_after_budget(health_run):
+    calls = health_run([[{"id": 1}, {"id": 2}]], "--budget-secs", "10", step_secs=10)
+    assert d.main() == 0
+    assert calls["processed"] == [1]
+    assert len(calls["pending"]) == 1
+
+
+@pytest.mark.parametrize("mode", ["--backfill", "--dry-run"])
+def test_health_backfill_and_dry_run_keep_one_bounded_page(health_run, mode):
+    calls = health_run([[{"id": 1}], [{"id": 2}]], mode)
+    assert d.main() == 0
+    assert calls["processed"] == [1]
+    assert len(calls["pending"]) == 1
+    assert calls["ticks"] == ([("backfill", 1, None)] if mode == "--backfill" else [])
+
+
+def test_health_pause_never_resolves_model_or_client_credentials_or_reads_pending(health_run, monkeypatch):
+    calls = health_run([], "--pause", "--reason", "maintenance")
+
+    def forbidden(*a, **kw):
+        raise AssertionError("pause reached model, client credential, or pending")
+
+    monkeypatch.setattr(d, "LLM", forbidden)
+    monkeypatch.setattr(d, "resolve_client_token", forbidden)
+    monkeypatch.setattr(calls["hub"], "pending", forbidden)
+    assert d.main() == 0
+    assert calls["ticks"] == [("paused", 0, "maintenance")]
+    assert calls["processed"] == []
+
+
+def test_health_pause_failure_is_not_success(health_run, monkeypatch):
+    real_hub = d.Hub
+    calls = health_run([], "--pause", "--reason", "maintenance")
+    monkeypatch.setattr(d, "Hub", real_hub)
+    sent = []
+
+    class RefusedResponse:
+        status_code = 400
+        text = "paused is not supported by this hub"
+
+    def refused(self, url, **kwargs):
+        sent.append(kwargs["json"])
+        return RefusedResponse()
+
+    monkeypatch.setattr(d.requests.Session, "post", refused)
+    assert d.main() == 1
+    assert calls["pending"] == []
+    assert len(sent) == 1 and sent[0]["mode"] == "paused"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--pause"],
+    ["--pause", "--reason", " "],
+    ["--pause", "--reason", "x" * 501],
+    ["--reason", "maintenance"],
+    ["--pause", "--reason", "maintenance", "--dry-run"],
+    ["--budget-secs", "0"],
+])
+def test_health_invalid_run_options_fail_before_credentials(health_run, monkeypatch, argv):
+    health_run([], *argv)
+
+    def forbidden(*a, **kw):
+        raise AssertionError("invalid options resolved credentials")
+
+    monkeypatch.setattr(d, "resolve_token", forbidden)
+    with pytest.raises(SystemExit) as exc:
+        d.main()
+    assert exc.value.code == 2
 
 
 def _capture_claude(monkeypatch) -> dict:

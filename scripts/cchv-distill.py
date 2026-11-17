@@ -433,8 +433,8 @@ class Hub:
         r.raise_for_status()
         return r
 
-    def post_tick(self, mode: str, groups_pending: int) -> None:
-        """Tell the hub this tick happened. Best-effort; never fails the run.
+    def post_tick(self, mode: str, groups_pending: int, reason: str | None = None) -> None:
+        """Tell the hub this tick happened. Telemetry is best-effort; a pause is not.
 
         Without it a tick is invisible: the only other hub call a tick with no
         work makes is the pending GET, which writes nothing, so "ticking hourly
@@ -450,18 +450,19 @@ class Hub:
         health endpoint; failing the run over that would trade the work for the
         telemetry about the work.
         """
+        payload = {
+            "mode": mode,
+            "groups_pending": groups_pending,
+            "distiller_version": DISTILL_VERSION,
+            "distiller_blob": script_blob_id(),
+        }
+        if reason is not None:
+            payload["reason"] = reason
+
         def attempt() -> None:
             r = self.session.post(
                 f"{self.url}/v1/journal/ticks",
-                json={
-                    "mode": mode,
-                    "groups_pending": groups_pending,
-                    # Which copy is ticking (#40) — the hub reports these next
-                    # to its own version, so "did both halves of the release
-                    # land" is one GET on /v1/healthz/journal.
-                    "distiller_version": DISTILL_VERSION,
-                    "distiller_blob": script_blob_id(),
-                },
+                json=payload,
                 timeout=HTTP_TIMEOUT_SECS,
             )
             if r.status_code >= 400:
@@ -470,6 +471,9 @@ class Hub:
                     response=r,
                 )
 
+        if mode == "paused":
+            _with_retry("pause", attempt)
+            return
         try:
             _with_retry("post tick", attempt)
         except (requests.RequestException, RuntimeError) as e:
@@ -1586,9 +1590,14 @@ def main() -> int:
     ap.add_argument("--from", dest="from_date",
                     help="backfill: date lower bound (YYYY-MM-DD)")
     ap.add_argument("--limit", type=int, default=None,
-                    help="max groups this run (default: 50 forward, 20 backfill)")
+                    help="groups per forward page, or max groups in backfill (default: 50 forward, 20 backfill)")
     ap.add_argument("--dry-run", action="store_true",
                     help="generate + validate + print, never POST")
+    ap.add_argument("--pause", action="store_true",
+                    help="record a deliberate pause and exit without reading pending")
+    ap.add_argument("--reason", help="with --pause: why the distiller is paused (1 to 500 characters)")
+    ap.add_argument("--budget-secs", type=int, default=2700,
+                    help="forward mode: stop starting new groups after this budget (default 2700)")
     ap.add_argument("--record-routing-floor", action="store_true",
                     help="record the routing file's counts and sha256 as its floor, then exit "
                          "(after an approved edit; refuses to lower a count)")
@@ -1600,7 +1609,24 @@ def main() -> int:
                          "~/.local/state/cchv) for `cchv-hub client-scope restamp-history --from`; "
                          "hub GETs only, no model call (design R3-E8)")
     args = ap.parse_args()
+    if args.budget_secs <= 0:
+        ap.error("--budget-secs must be positive")
+    if args.reason is not None and not args.pause:
+        ap.error("--reason requires --pause")
+    if args.pause:
+        if args.backfill or args.dry_run or args.restamp_history or args.record_routing_floor or args.from_date:
+            ap.error("--pause cannot be combined with other run modes")
+        if args.reason is None or not args.reason.strip() or len(args.reason) > 500:
+            ap.error("--pause requires --reason with 1 to 500 characters")
+        log(f"cchv-distill {DISTILL_VERSION} blob={script_blob_id()[:12]} mode=paused")
+        try:
+            Hub(args.hub_url, resolve_token()).post_tick("paused", 0, reason=args.reason)
+        except (requests.RequestException, RuntimeError) as e:
+            log(f"FATAL: pause record failed: {e}")
+            return 1
+        return 0
 
+    started = time.monotonic()
     if args.restamp_history:
         log(f"cchv-distill {DISTILL_VERSION} blob={script_blob_id()[:12]} mode=restamp-history")
         routing, generation = load_routing_snapshot(ROUTING_FILE, floor=ROUTING_FLOOR_FILE)
@@ -1674,12 +1700,27 @@ def main() -> int:
         return 0
     log(f"{len(groups)} group(s) pending (from={from_date or 'archive start'}, limit={limit})")
 
-    failures = 0
-    for group in groups:
-        if not run_group(hub, group, llm, args.dry_run):
-            failures += 1
+    failures = successes = 0
+    drain = not args.backfill and not args.dry_run
+    while groups:
+        batch_successes = 0
+        for group in groups:
+            if drain and time.monotonic() - started >= args.budget_secs:
+                break
+            if run_group(hub, group, llm, args.dry_run):
+                successes += 1
+                batch_successes += 1
+            else:
+                failures += 1
+        if not drain or batch_successes == 0 or time.monotonic() - started >= args.budget_secs:
+            break
+        try:
+            groups = hub.pending(from_date, limit)
+        except requests.RequestException as e:
+            log(f"FATAL: pending query failed: {e}")
+            return 1
 
-    log(f"done: {len(groups) - failures} ok, {failures} failed")
+    log(f"done: {successes} ok, {failures} failed")
     if ROUTE_COUNTS:
         log("routes: " + ", ".join(f"{k}={v}" for k, v in sorted(ROUTE_COUNTS.items())))
     return 1 if failures else 0
