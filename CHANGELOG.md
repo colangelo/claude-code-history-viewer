@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **sync-daemon no longer re-sends a whole Codex / Copilot session when a tool result lands late (#49)** — those parsers merge a tool result into the earlier message that made the call, which changed an already-acknowledged message key and broke the prefix digest on every pass. Their last 64 messages are now kept out of the digest. A digest miss is also logged (provider, message count, first differing 64-message chunk; no content) and counted in `SyncStats.digest_misses`.
+
 ### Added
 - **`GET /v1/healthz/ingest` gains an `exclude` query param** — a comma-separated hostname list dropped from the stale/503 alert verdict (each excluded machine still reports its real `stale` flag plus `excluded:true`). Matching is case-insensitive and mDNS-`.local`-suffix tolerant, so `exclude=ac-mbp` matches the archive's stored `ac-mbp.local`. Lets monitoring mask a decommissioning machine's expected-dead daemon (e.g. `ac-mbp`) without blinding the check to a real dead daemon on a live machine, and keeps the policy in the poller's check config so changing the set needs no hub redeploy.
 - **Cross-machine history archive (MVP)** — a Cargo workspace alongside the desktop app that extracts every machine's AI coding history into a central, searchable Postgres archive, directly solving Claude Code's 30-day local-history deletion. See [`docs/archive/deployment.md`](docs/archive/deployment.md).

@@ -596,7 +596,8 @@ async fn a_rewritten_prefix_is_resent_in_full() {
         "/Users/test/proj",
     );
     std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
-    sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    let stats = sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    assert_eq!(stats.digest_misses, 1, "the miss is counted for diagnosis");
 
     let pass2: Vec<i32> = hub.sent()[3..].iter().map(|(s, _)| *s).collect();
     assert_eq!(
