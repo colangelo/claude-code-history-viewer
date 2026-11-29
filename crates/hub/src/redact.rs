@@ -560,6 +560,7 @@ fn userinfo_secret(text: &str, from: usize) -> Option<(usize, usize)> {
 fn spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut extra: Vec<Span> = Vec::new();
+    let mut seen_userinfo: Vec<&str> = Vec::new();
     for index in DETECTOR.prefilter.matches(text) {
         let rule = RULES[index];
         for captures in DETECTOR.patterns[index].captures_iter(text) {
@@ -603,7 +604,27 @@ fn spans(text: &str) -> Vec<Span> {
                         // Exact repeats of the secret are replaced with it, as `pair`
                         // does, and counted once.
                         let secret = &text[start..end];
-                        for (at, _) in text.match_indices(secret) {
+                        // A secret seen on an earlier capture already has every
+                        // span; this capture only adds its own counted one, so the
+                        // scan stays linear in the number of URLs.
+                        if seen_userinfo.contains(&secret) {
+                            spans.push(Span {
+                                start,
+                                end,
+                                finding: finding(rule, None, secret),
+                                counted: true,
+                            });
+                            continue;
+                        }
+                        seen_userinfo.push(secret);
+                        // A short one-class value (`postgres`) is replaced where it
+                        // is the password only, never in the rest of the text.
+                        let repeats = if repeat_eligible(secret) {
+                            text.match_indices(secret).map(|(at, _)| at).collect()
+                        } else {
+                            vec![start]
+                        };
+                        for at in repeats {
                             spans.push(Span {
                                 start: at,
                                 end: at + secret.len(),
@@ -715,6 +736,17 @@ fn pair_spans(text: &str, spans: &mut Vec<Span>) {
             });
         }
     }
+}
+
+/// Whether exact bare repeats of a `userinfo` secret are replaced too: 12 or
+/// more characters, or at least two character classes. A short one-class word
+/// (`postgres`) would rewrite ordinary text (security P3 R2).
+fn repeat_eligible(value: &str) -> bool {
+    value.chars().count() >= 12
+        || finding(Rule::Userinfo, None, value)
+            .value_classes
+            .count_ones()
+            >= 2
 }
 
 fn pair_finding(name: &str, value: &str, basis: pair::Basis) -> Finding {
@@ -1085,8 +1117,11 @@ pub fn apply_to_message(
                     .map(|(_, v)| v.to_owned()),
             );
         }
-        values.sort();
+        // Longest first, so a secret that is a prefix of another cannot leave
+        // the longer one's tail behind.
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         values.dedup();
+        values.retain(|v| repeat_eligible(v));
         values
     } else {
         Vec::new()
@@ -1111,6 +1146,17 @@ pub fn apply_to_message(
     }
     out
 }
+
+const STRUCTURAL_KEYS: [&str; 8] = [
+    "type",
+    "id",
+    "uuid",
+    "tool_use_id",
+    "session_id",
+    "sessionId",
+    "cwd",
+    "message_id",
+];
 
 const USERINFO_MARKER: &str = "[REDACTED:userinfo]";
 
@@ -1139,9 +1185,15 @@ fn replace_repeats(v: &mut Value, values: &[String]) {
         Value::Array(items) => items
             .iter_mut()
             .for_each(|item| replace_repeats(item, values)),
-        Value::Object(map) => map
-            .values_mut()
-            .for_each(|item| replace_repeats(item, values)),
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                // Structural string fields (`type`, `cwd`, ids) are never secrets.
+                if matches!(item, Value::String(_)) && STRUCTURAL_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                replace_repeats(item, values);
+            }
+        }
         _ => {}
     }
 }
@@ -2763,5 +2815,61 @@ mod tests {
                 "{text}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn userinfo_prefix_secrets_leave_no_tail_and_short_words_stay_put() {
+        // A secret that is a prefix of another one.
+        let long = format!("{}Zq", "abcdefgh1234");
+        let short = "abcdefgh1234".to_owned();
+        let mut raw = serde_json::json!({
+            "a": format!("https://u:{short}@h.example.test and https://v:{long}@h.example.test"),
+            "b": format!("bare {long}"),
+        });
+        apply_to_message(&mut raw, None, None, &[Rule::Userinfo]);
+        let stored = raw.to_string();
+        assert!(!stored.contains("Zq"), "{stored}");
+        // A short one-class word is replaced only where it is the password.
+        let mut raw = serde_json::json!({
+            "u": "postgres://postgres:postgres@db.example.test/x",
+            "cwd": "/srv/postgres",
+            "note": "the postgres server",
+        });
+        apply_to_message(&mut raw, None, None, &[Rule::Userinfo]);
+        assert_eq!(raw["cwd"], "/srv/postgres", "{raw}");
+        assert_eq!(raw["note"], "the postgres server", "{raw}");
+        assert!(
+            raw["u"].as_str().unwrap().contains("[REDACTED:userinfo]"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn userinfo_structural_fields_are_never_rewritten_by_a_repeat() {
+        let token = hex(40);
+        let mut raw = serde_json::json!({
+            "a": format!("https://ac:{token}@h.example.test"),
+            "cwd": format!("/x/{token}"),
+            "id": token.clone(),
+            "text": format!("bare {token}"),
+        });
+        apply_to_message(&mut raw, None, None, &[Rule::Userinfo]);
+        assert_eq!(raw["cwd"], format!("/x/{token}"));
+        assert_eq!(raw["id"], token.as_str());
+        assert!(!raw["text"].as_str().unwrap().contains(&token));
+    }
+
+    #[test]
+    fn userinfo_repeated_urls_stay_linear_and_are_each_counted() {
+        let secret = synthetic(24, ALPHABET);
+        let text = format!("see https://u:{secret}@h.example.test/x ok\n").repeat(20_000);
+        let start = std::time::Instant::now();
+        let hits = userinfo_hits(&text);
+        assert_eq!(hits, 20_000);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }
