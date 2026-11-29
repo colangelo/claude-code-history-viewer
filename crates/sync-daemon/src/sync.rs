@@ -163,11 +163,19 @@ fn acknowledged(provider: &str, messages: &[IngestMessage]) -> (usize, String, V
 /// Where this pass starts sending, and why it could not start later.
 struct TailPlan {
     start: usize,
-    /// Set when a digest existed but the parse no longer reproduces it: the
-    /// index of the first message of the first differing chunk (at most
-    /// `CHUNK - 1` before the first differing key), or `None` when the file
-    /// merely shrank or has fewer messages than were acknowledged.
-    miss: Option<Option<usize>>,
+    /// Set when a digest existed but the parse no longer reproduces it.
+    miss: Option<DigestMiss>,
+}
+
+/// Why the acknowledged prefix could not be reused.
+#[derive(Clone, Copy)]
+enum DigestMiss {
+    /// The file shrank or has fewer messages than were acknowledged.
+    Shrunk,
+    /// A prefix key changed (a rewrite): the index of the first message of the
+    /// first differing chunk (at most `CHUNK - 1` before the first differing
+    /// key), when it could be narrowed.
+    Rewritten(Option<usize>),
 }
 
 /// Index of the first message this pass must send. Past what the hub already
@@ -183,7 +191,7 @@ fn tail_plan(prev: Option<&FileState>, size: u64, messages: &[IngestMessage]) ->
     };
     let len = prev.digest_len.unwrap_or(prev.message_count);
     if size < prev.size || messages.len() < len {
-        return full(Some(None));
+        return full(Some(DigestMiss::Shrunk));
     }
     if prefix_digest(&messages[..len]) == acked {
         return TailPlan {
@@ -196,7 +204,7 @@ fn tail_plan(prev: Option<&FileState>, size: u64, messages: &[IngestMessage]) ->
         .zip(&prev.chunk_digests)
         .position(|(now, then)| now != then)
         .map(|i| i * CHUNK);
-    full(Some(first_bad))
+    full(Some(DigestMiss::Rewritten(first_bad)))
 }
 
 /// Run one full sync pass and return what happened. `exclude` lists providers
@@ -342,8 +350,12 @@ pub async fn run_once_scoped<C: HubClient>(
             let plan = tail_plan(checkpoint.files.get(file.as_str()), size, &ing_messages);
             let start = plan.start;
             stats.messages_already_acknowledged += start;
-            if let Some(first_diff) = plan.miss {
+            if let Some(miss) = plan.miss {
                 stats.digest_misses += 1;
+                let first_diff = match miss {
+                    DigestMiss::Shrunk => None,
+                    DigestMiss::Rewritten(at) => at,
+                };
                 // Counts only: no keys, text, paths or session ids.
                 tracing::info!(
                     provider = %provider_str,
