@@ -5,7 +5,7 @@
 //! Backfill and incremental are the same pass: a session with no checkpoint is
 //! delivered in full. A changed session is re-parsed in full, but only the
 //! messages after the last acknowledged one are SENT, when the current parse
-//! still starts with exactly what the hub acknowledged (`tail_start`); anything
+//! still starts with exactly what the hub acknowledged (`tail_plan`); anything
 //! else — a shrunk file, a rewritten prefix, an old checkpoint — is re-sent in
 //! full, and the hub's idempotent ingest keeps that free of duplicates. A file
 //! that disappears is simply not seen again — the daemon never issues deletes
@@ -75,6 +75,9 @@ pub struct SyncStats {
     /// Messages of changed sessions NOT sent because the hub had already
     /// acknowledged them on an earlier pass (#49).
     pub messages_already_acknowledged: usize,
+    /// Changed sessions whose acknowledged prefix no longer matched the parse,
+    /// so they were re-sent in full (#49). Each is logged, counts only.
+    pub digest_misses: usize,
     /// Projects skipped whole because `project_path_exclude` matched them.
     pub projects_path_excluded: usize,
     pub errors: usize,
@@ -100,20 +103,79 @@ fn file_meta(path: &str) -> Option<(u64, u64)> {
     Some((md.len(), mtime))
 }
 
-/// Digest of a run of message keys: the identity of what the hub acknowledged
-/// for a session. Keys are deterministic per position (`convert::message_key`),
-/// so an unchanged prefix reproduces it exactly.
-fn prefix_digest(messages: &[IngestMessage]) -> String {
+/// Messages per diagnostic chunk digest.
+const CHUNK: usize = 64;
+
+/// Providers whose parser merges a tool result into the assistant message that
+/// made the call, however late the result arrives. That rewrites an
+/// already-acknowledged message, so the last messages are never trusted as
+/// acknowledged: they are re-sent (the hub dedups) and kept out of the digest.
+const SETTLE_WINDOW: usize = 64;
+
+fn settle_window(provider: &str) -> usize {
+    match provider {
+        "codex" | "openinterpreter" | "copilot" => SETTLE_WINDOW,
+        _ => 0,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn digest_of(messages: &[IngestMessage]) -> Sha256 {
     let mut h = Sha256::new();
     for m in messages {
         h.update(m.message_key.as_bytes());
         h.update([0]);
     }
-    let mut out = String::with_capacity(64);
-    for b in h.finalize() {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    h
+}
+
+/// Digest of a run of message keys: the identity of what the hub acknowledged
+/// for a session. Keys are deterministic per position (`convert::message_key`),
+/// so an unchanged prefix reproduces it exactly.
+fn prefix_digest(messages: &[IngestMessage]) -> String {
+    hex(&digest_of(messages).finalize())
+}
+
+fn chunk_digests(messages: &[IngestMessage]) -> Vec<String> {
+    messages
+        .chunks(CHUNK)
+        .map(|c| hex(&digest_of(c).finalize()[..8]))
+        .collect()
+}
+
+/// What to checkpoint after a successful delivery of `messages`.
+fn acknowledged(provider: &str, messages: &[IngestMessage]) -> (usize, String, Vec<String>) {
+    let len = messages.len().saturating_sub(settle_window(provider));
+    (
+        len,
+        prefix_digest(&messages[..len]),
+        chunk_digests(&messages[..len]),
+    )
+}
+
+/// Where this pass starts sending, and why it could not start later.
+struct TailPlan {
+    start: usize,
+    /// Set when a digest existed but the parse no longer reproduces it.
+    miss: Option<DigestMiss>,
+}
+
+/// Why the acknowledged prefix could not be reused.
+#[derive(Clone, Copy)]
+enum DigestMiss {
+    /// The file shrank or has fewer messages than were acknowledged.
+    Shrunk,
+    /// A prefix key changed (a rewrite): the index of the first message of the
+    /// first differing chunk (at most `CHUNK - 1` before the first differing
+    /// key), when it could be narrowed.
+    Rewritten(Option<usize>),
 }
 
 /// Index of the first message this pass must send. Past what the hub already
@@ -121,18 +183,28 @@ fn prefix_digest(messages: &[IngestMessage]) -> String {
 /// re-send, which the hub dedups) whenever that cannot be shown: no checkpoint,
 /// an entry from before #49 with no digest, a file that shrank, fewer messages
 /// than acknowledged, or a prefix whose keys changed (a rewrite).
-fn tail_start(prev: Option<&FileState>, size: u64, messages: &[IngestMessage]) -> usize {
-    let Some(prev) = prev else { return 0 };
-    let Some(acknowledged) = prev.prefix_digest.as_deref() else {
-        return 0;
+fn tail_plan(prev: Option<&FileState>, size: u64, messages: &[IngestMessage]) -> TailPlan {
+    let full = |miss| TailPlan { start: 0, miss };
+    let Some(prev) = prev else { return full(None) };
+    let Some(acked) = prev.prefix_digest.as_deref() else {
+        return full(None);
     };
-    if size < prev.size || messages.len() < prev.message_count {
-        return 0;
+    let len = prev.digest_len.unwrap_or(prev.message_count);
+    if size < prev.size || messages.len() < len {
+        return full(Some(DigestMiss::Shrunk));
     }
-    if prefix_digest(&messages[..prev.message_count]) != acknowledged {
-        return 0;
+    if prefix_digest(&messages[..len]) == acked {
+        return TailPlan {
+            start: len,
+            miss: None,
+        };
     }
-    prev.message_count
+    let first_bad = chunk_digests(&messages[..len])
+        .iter()
+        .zip(&prev.chunk_digests)
+        .position(|(now, then)| now != then)
+        .map(|i| i * CHUNK);
+    full(Some(DigestMiss::Rewritten(first_bad)))
 }
 
 /// Run one full sync pass and return what happened. `exclude` lists providers
@@ -275,8 +347,24 @@ pub async fn run_once_scoped<C: HubClient>(
             // Every message is converted (keys and seq stay absolute), but only
             // the unacknowledged tail goes on the wire. An empty tail still
             // sends the session row, so its metadata keeps refreshing.
-            let start = tail_start(checkpoint.files.get(file.as_str()), size, &ing_messages);
+            let plan = tail_plan(checkpoint.files.get(file.as_str()), size, &ing_messages);
+            let start = plan.start;
             stats.messages_already_acknowledged += start;
+            if let Some(miss) = plan.miss {
+                stats.digest_misses += 1;
+                let first_diff = match miss {
+                    DigestMiss::Shrunk => None,
+                    DigestMiss::Rewritten(at) => at,
+                };
+                // Counts only: no keys, text, paths or session ids.
+                tracing::info!(
+                    provider = %provider_str,
+                    messages = ing_messages.len(),
+                    first_diff_chunk_start = ?first_diff,
+                    chunk = CHUNK,
+                    "acknowledged prefix no longer matches the parse; re-sending the session in full"
+                );
+            }
             let ok = deliver_session(
                 client,
                 &machine,
@@ -289,6 +377,7 @@ pub async fn run_once_scoped<C: HubClient>(
             .await;
 
             if ok {
+                let (digest_len, digest, chunks) = acknowledged(&provider_str, &ing_messages);
                 checkpoint.record(
                     file.clone(),
                     FileState {
@@ -296,7 +385,9 @@ pub async fn run_once_scoped<C: HubClient>(
                         mtime_ms: mtime,
                         message_count: ing_messages.len(),
                         last_synced_ms: now_ms(),
-                        prefix_digest: Some(prefix_digest(&ing_messages)),
+                        prefix_digest: Some(digest),
+                        digest_len: Some(digest_len),
+                        chunk_digests: chunks,
                     },
                 );
                 if let Err(e) = checkpoint.save() {

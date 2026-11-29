@@ -4,7 +4,7 @@
 //! digest of the acknowledged message keys + a timestamp at the moment the hub
 //! acknowledged it. A file is considered unchanged (and skipped) when its
 //! current size and mtime match the checkpoint; a changed file sends only what
-//! follows the acknowledged prefix (see `sync::tail_start`), so re-runs never
+//! follows the acknowledged prefix (see `sync::tail_plan`), so re-runs never
 //! re-send already-acknowledged data. Persisted atomically so a crash
 //! mid-write cannot corrupt it.
 
@@ -26,6 +26,16 @@ pub struct FileState {
     /// `None` for entries written before tail-only sync (#49).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_digest: Option<String>,
+    /// How many leading messages `prefix_digest` covers. `None` (entries from
+    /// before the settle window) means all `message_count` of them. Providers
+    /// that merge a late tool result into an earlier message leave the last
+    /// few messages out of the digest, so such a merge cannot invalidate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_len: Option<usize>,
+    /// Per-chunk digests of the messages `prefix_digest` covers, used only to
+    /// say WHERE a digest miss began (counts-only diagnostic, #49).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_digests: Vec<String>,
 }
 
 /// Consecutive whole-session delivery failures attempted at full cost before
@@ -227,6 +237,8 @@ mod tests {
                 message_count: 3,
                 last_synced_ms: 0,
                 prefix_digest: None,
+                digest_len: None,
+                chunk_digests: Vec::new(),
             },
         );
         assert!(c.failures.is_empty());

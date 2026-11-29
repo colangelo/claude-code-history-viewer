@@ -596,7 +596,8 @@ async fn a_rewritten_prefix_is_resent_in_full() {
         "/Users/test/proj",
     );
     std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
-    sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    let stats = sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    assert_eq!(stats.digest_misses, 1, "the miss is counted for diagnosis");
 
     let pass2: Vec<i32> = hub.sent()[3..].iter().map(|(s, _)| *s).collect();
     assert_eq!(
@@ -898,5 +899,91 @@ async fn an_extra_claude_root_is_archived_only_when_listed() {
     assert!(
         sent(&hub).is_empty(),
         "excluding claude skips its extra roots too"
+    );
+}
+
+// ----- #49 follow-up: a parser that rewrites an already-sent message ---------
+//
+// Codex (and Copilot CLI) merge a tool result INTO the earlier assistant
+// message that made the call. A pass that ran while the call was still pending
+// acknowledged that message without the result; the next pass parses it WITH
+// the result, so its `message_key` (content is part of it) changed and the
+// prefix digest missed: the whole session re-sent, once per tool call.
+
+fn codex_line(ts_sec: usize, kind: &str, payload: serde_json::Value) -> String {
+    json!({
+        "timestamp": format!("2026-02-19T12:{:02}:{:02}Z", ts_sec / 60, ts_sec % 60),
+        "type": kind,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+fn codex_chat(n: usize) -> String {
+    codex_line(
+        n,
+        "response_item",
+        json!({
+            "id": format!("item-{n}"), "type": "message", "role": "assistant",
+            "content": [{ "type": "output_text", "text": format!("chat {n}") }]
+        }),
+    )
+}
+
+#[tokio::test]
+#[serial]
+async fn a_tool_result_merged_into_an_earlier_message_does_not_resend_the_session() {
+    let fx = fixture();
+    let codex_home = fx.home.join("codex-home");
+    let sessions = codex_home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::env::set_var("CODEX_HOME", &codex_home);
+    let file = sessions.join("rollout-2026-02-19.jsonl");
+
+    let mut lines = vec![codex_line(
+        0,
+        "session_meta",
+        json!({ "id": "sess-cx", "cwd": "/Users/test/proj" }),
+    )];
+    lines.extend((1..=100).map(codex_chat));
+    // The call is pending: its output has not been written yet.
+    lines.push(codex_line(
+        101,
+        "response_item",
+        json!({ "id": "item-call", "type": "function_call", "name": "exec_command",
+                "call_id": "call_1", "arguments": "{\"cmd\":\"pwd\"}" }),
+    ));
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+
+    let hub = MockHub::default();
+    let mut cp = Checkpoint::load(&fx.state_dir);
+    sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    let first = hub.sent().len();
+    assert_eq!(first, 101, "100 chat messages and the pending call");
+
+    // The output arrives and is merged into the call message; one more turn.
+    append(
+        &file,
+        &[
+            codex_line(
+                102,
+                "response_item",
+                json!({ "id": "item-out", "type": "function_call_output",
+                        "call_id": "call_1", "output": "{\"output\":\"/tmp\"}" }),
+            ),
+            codex_chat(103),
+        ],
+    );
+    let stats = sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    std::env::remove_var("CODEX_HOME");
+
+    let resent = hub.sent().len() - first;
+    assert!(
+        resent < 70,
+        "a merge into a recent message must not re-send the whole session, sent {resent}"
+    );
+    assert!(
+        stats.messages_already_acknowledged > 0,
+        "the settled prefix is still skipped"
     );
 }
