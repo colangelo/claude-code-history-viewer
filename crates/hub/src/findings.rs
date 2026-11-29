@@ -36,7 +36,9 @@ pub fn parse_since(s: &str) -> Option<i64> {
         'd' => 86_400,
         _ => return None,
     };
-    n.checked_mul(mult)
+    // Ten years at most: a larger window makes `make_interval` raise a 500 on an
+    // unauthenticated route.
+    n.checked_mul(mult).filter(|secs| *secs <= 315_360_000)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1408,6 +1410,8 @@ mod tests {
         assert_eq!(parse_since("90m"), Some(5_400));
         assert_eq!(parse_since("3600"), Some(3_600));
         assert_eq!(parse_since("0h"), None);
+        assert_eq!(parse_since("99999999999999d"), None);
+        assert_eq!(parse_since("3650d"), Some(315_360_000));
         assert_eq!(parse_since("2w"), None);
         assert_eq!(parse_since("h"), None);
     }

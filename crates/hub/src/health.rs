@@ -396,12 +396,19 @@ fn horizon_from(now: DateTime<Utc>, day_start_hour: i32, within_days: i32) -> Na
 /// Parse an optional positive-integer query param, or fall back to `default`.
 /// Non-numeric / non-positive input becomes a `400` naming the parameter —
 /// same contract as `parse_stale_after_secs`.
+/// The largest value a health query parameter may carry (ten years in seconds,
+/// or days for `within_days` after its own cap): these routes need no auth, and a
+/// value near `i64::MAX` panics chrono's `Duration` constructors.
+const MAX_PARAM: i64 = 315_360_000;
+/// `within_days` is a day count that also scans the archive: ten years at most.
+const MAX_WITHIN_DAYS: i64 = 3650;
+
 fn parse_positive(raw: Option<&str>, name: &str, default: i64) -> Result<i64, HubError> {
     let Some(raw) = raw else {
         return Ok(default);
     };
     match raw.parse::<i64>() {
-        Ok(v) if v > 0 => Ok(v),
+        Ok(v) if v > 0 && v <= MAX_PARAM => Ok(v),
         _ => Err(HubError::BadRequest(format!(
             "{name} must be a positive integer, got {raw:?}"
         ))),
@@ -445,6 +452,11 @@ pub async fn healthz_journal(
         "within_days",
         i64::from(DEFAULT_JOURNAL_WITHIN_DAYS),
     )?;
+    if within_days_i64 > MAX_WITHIN_DAYS {
+        return Err(HubError::BadRequest(format!(
+            "within_days must be at most {MAX_WITHIN_DAYS}, got {within_days_i64}"
+        )));
+    }
     let within_days = i32::try_from(within_days_i64).map_err(|_| {
         HubError::BadRequest(format!("within_days too large, got {within_days_i64}"))
     })?;
@@ -829,6 +841,19 @@ mod tests {
     fn parse_positive_rejects_non_numeric() {
         let err = parse_positive(Some("abc"), "grace_secs", 7200).unwrap_err();
         assert!(matches!(err, HubError::BadRequest(m) if m.contains("grace_secs")));
+    }
+
+    #[test]
+    fn parse_positive_rejects_values_that_overflow_chrono() {
+        assert!(parse_positive(Some("9223372036854775807"), "stale_after_secs", 60).is_err());
+        assert!(parse_positive(Some("315360001"), "grace_secs", 7200).is_err());
+        assert_eq!(
+            parse_positive(Some("315360000"), "grace_secs", 7200).unwrap(),
+            315_360_000
+        );
+        // The largest accepted values still build a Duration without panicking.
+        let _ = chrono::Duration::seconds(MAX_PARAM);
+        let _ = chrono::Duration::days(MAX_WITHIN_DAYS);
     }
 
     #[test]
