@@ -1201,7 +1201,24 @@ def _aiproxy_generate(llm: LLM, prompt: str) -> tuple[str, str]:
 
 
 # Without these the child `claude` can only use the direct login.
-PROXY_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
+# Everything that can point the CLI at another endpoint or another login: the direct
+# route strips all of it, so a launchd environment cannot carry a client's text away.
+PROXY_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+)
 
 
 def describe(text: str) -> str:
@@ -1241,7 +1258,9 @@ def _claude_generate(model: str, prompt: str, direct: bool = False) -> tuple[str
             # Print mode persists a session by default, and from cwd=~ it lands in
             # the home project, where the daemon archives the whole prompt and the
             # next night distills it again outside its protected route (B-1).
-            ["claude", "-p", "--no-session-persistence", *settings,
+            # `--tools ""`: the call only summarises the prompt. With tools on, a line
+            # in a transcript could make the model Read a file under ~ into the summary.
+            ["claude", "-p", "--no-session-persistence", "--tools", "", *settings,
              "--model", model, "--output-format", "json"],
             input=prompt,
             capture_output=True,
@@ -1533,6 +1552,20 @@ def process_group(hub: Hub, group: dict, llm: LLM, dry_run: bool) -> bool:
     return True
 
 
+def run_group(hub: "Hub", group: dict, llm: "LLM", dry_run: bool) -> bool:
+    """One group, never raising: False on any failure, so the groups after it still run."""
+    try:
+        return bool(process_group(hub, group, llm, dry_run))
+    except Exception as e:  # noqa: BLE001 - one bad group must not abort the run
+        # A protected group's path stays out of the log. The text of the errors the
+        # pipeline raises on purpose is already safe (length and hash, never the
+        # CLI's output); any other exception logs its type only.
+        known = isinstance(e, (RuntimeError, requests.RequestException, subprocess.TimeoutExpired,
+                               json.JSONDecodeError, KeyError))
+        log(f"ERROR on {group.get('entry_date')}: {type(e).__name__}" + (f": {e}" if known else ""))
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="cchv-distill — journal-entries distiller for the cchv archive hub"
@@ -1643,13 +1676,8 @@ def main() -> int:
 
     failures = 0
     for group in groups:
-        try:
-            if not process_group(hub, group, llm, args.dry_run):
-                failures += 1
-        except (RuntimeError, requests.RequestException, subprocess.TimeoutExpired,
-                json.JSONDecodeError, KeyError) as e:
+        if not run_group(hub, group, llm, args.dry_run):
             failures += 1
-            log(f"ERROR on {group.get('entry_date')} {group.get('project_path')}: {e}")
 
     log(f"done: {len(groups) - failures} ok, {failures} failed")
     if ROUTE_COUNTS:

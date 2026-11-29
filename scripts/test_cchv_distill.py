@@ -1756,3 +1756,42 @@ def test_restamp_reads_as_a_client_reader_in_every_mode(tmp_path) -> None:
     health = {"mode": "observe", "generation": RESTAMP_GEN[:12], "caller_scope": "lab"}
     with pytest.raises(d.RestampRefused, match="client reader"):
         _classify(tmp_path, [_entry(1)], {1: LAB_SESSION}, health)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_claude_call_has_no_tools(monkeypatch, direct) -> None:
+    """A transcript line must not be able to make the summariser Read a file."""
+    seen = _capture_claude(monkeypatch)
+    d._claude_generate("m", "p", direct=direct)
+    assert seen["cmd"][seen["cmd"].index("--tools") + 1] == ""
+
+
+def test_direct_route_strips_every_endpoint_and_login_override(monkeypatch) -> None:
+    for name in d.PROXY_ENV:
+        monkeypatch.setenv(name, "x")
+    seen = _capture_claude(monkeypatch)
+    d._claude_generate("m", "p", direct=True)
+    assert not [n for n in d.PROXY_ENV if n in seen["env"]]
+    seen = _capture_claude(monkeypatch)
+    d._claude_generate("m", "p", direct=False)
+    assert "ANTHROPIC_API_KEY" in seen["env"]
+
+
+def test_one_malformed_group_does_not_abort_the_run(monkeypatch) -> None:
+    """An unexpected error in one group is counted and logged by type only, never
+    with the project path; the groups after it still run."""
+    logged: list[str] = []
+    monkeypatch.setattr(d, "log", logged.append)
+
+    def process_group(hub, group, llm, dry_run):
+        if group["entry_date"] == "2026-10-01":
+            raise AttributeError("'list' object has no attribute 'get'")
+        return True
+
+    monkeypatch.setattr(d, "process_group", process_group)
+    bad = {"entry_date": "2026-10-01", "project_path": "/clients/secret-project"}
+    good = {"entry_date": "2026-10-02", "project_path": "/w/p"}
+    assert d.run_group(None, bad, None, False) is False
+    assert d.run_group(None, good, None, False) is True
+    assert logged == ["ERROR on 2026-10-01: AttributeError"]
+    assert "secret-project" not in " ".join(logged)

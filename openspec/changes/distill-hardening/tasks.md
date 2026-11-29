@@ -1,0 +1,3 @@
+- [x] 1 `--tools ""`, wider `PROXY_ENV`, `run_group`
+- [x] 2 three tests
+- [ ] 3 ship with the next release; refresh the installed copy
