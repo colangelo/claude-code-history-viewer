@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`hub findings dry-run|redact --literal-fingerprint`** reads exact values from stdin (never argv) and finds or redacts every occurrence in `raw`, `content` and `search_text` (rule `literal`, 16-byte minimum). It cleans a revoked secret that no detector shape matches (the old mail MCP token, a messaging token value). Not part of ingest or `messages_by_rule_all`. A test pins that `CLAUDE_CODE_MESSAGING_TOKEN` is matched by name by `assign`. (OpenSpec `literal-fingerprint-redaction`, ac/security a1115-08)
 
+### Fixed
+- **sync-daemon no longer re-sends a whole Codex / Copilot session when a tool result lands late (#49)** — those parsers merge a tool result into the earlier message that made the call, which changed an already-acknowledged message key and broke the prefix digest on every pass. Their last 64 messages are now kept out of the digest. A digest miss is also logged (provider, message count, first differing 64-message chunk; no content) and counted in `SyncStats.digest_misses`.
+- **Unauthenticated health routes can no longer panic or 500.** `grace_secs`, `stale_after_secs` and the findings `since` are capped at ten years and `within_days` at 3650; a value near `i64::MAX` used to panic chrono's `Duration` or raise a database interval error.
+- **`userinfo` repeats**: the scan is linear in the number of URLs (it was quadratic), a secret that is a prefix of another leaves no tail, a short one-class word (`postgres`) is replaced only where it is the password, and `type`, `cwd` and id fields are never rewritten by a bare repeat (security P3 R2, test-audit findings).
+- **Distiller** (OpenSpec `distill-hardening`): `claude -p` runs with no tools (`--tools ""`), the direct route strips every endpoint, proxy and login-override variable, and one failing group no longer aborts the run or logs its project path.
+
 ## [0.44.2] - 2026-11-13
 
 ### Fixed
@@ -29,9 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Browser login with persistent sessions** and a failed-credential limit on `/v1/login` (release A of `hub-read-needs-credential`): auth counts at `/v1/healthz/auth`, token checks, cookie login, and login wording and focus per the frontend review.
 
 ## [Unreleased]
-
-### Fixed
-- **sync-daemon no longer re-sends a whole Codex / Copilot session when a tool result lands late (#49)** — those parsers merge a tool result into the earlier message that made the call, which changed an already-acknowledged message key and broke the prefix digest on every pass. Their last 64 messages are now kept out of the digest. A digest miss is also logged (provider, message count, first differing 64-message chunk; no content) and counted in `SyncStats.digest_misses`.
 
 ### Added
 - **`GET /v1/healthz/ingest` gains an `exclude` query param** — a comma-separated hostname list dropped from the stale/503 alert verdict (each excluded machine still reports its real `stale` flag plus `excluded:true`). Matching is case-insensitive and mDNS-`.local`-suffix tolerant, so `exclude=ac-mbp` matches the archive's stored `ac-mbp.local`. Lets monitoring mask a decommissioning machine's expected-dead daemon (e.g. `ac-mbp`) without blinding the check to a real dead daemon on a live machine, and keeps the policy in the poller's check config so changing the set needs no hub redeploy.
