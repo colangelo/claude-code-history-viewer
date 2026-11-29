@@ -5,7 +5,7 @@
 
 use regex::{Regex, RegexSet};
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use crate::pair;
 
@@ -32,6 +32,10 @@ pub enum Rule {
     /// no secret-named key or known prefix, which no other rule can see (a Gitea
     /// token reached the archive that way, 2026-11-13).
     Userinfo,
+    /// An exact value an operator supplied on stdin (`hub findings ... --literal-fingerprint`),
+    /// for a secret already known to be leaked and revoked. Never part of
+    /// [`Rule::ALL`]: ingest does not know any value, so it never fires there.
+    Literal,
 }
 
 impl Rule {
@@ -47,7 +51,10 @@ impl Rule {
     ];
 
     pub fn from_id(id: &str) -> Option<Rule> {
-        Self::ALL.into_iter().find(|r| r.id() == id)
+        Self::ALL
+            .into_iter()
+            .chain([Rule::Literal])
+            .find(|r| r.id() == id)
     }
 
     /// Whether `rules` selects this rule. Selecting `assign` also selects
@@ -68,6 +75,7 @@ impl Rule {
             Self::AssignHexSecret => "assign-hex-secret",
             Self::Pair => "pair",
             Self::Userinfo => "userinfo",
+            Self::Literal => "literal",
         }
     }
 }
@@ -588,6 +596,7 @@ fn spans(text: &str) -> Vec<Span> {
                 Rule::AssignStrong => unreachable!("assign-strong has no pattern"),
                 Rule::AssignHexSecret => unreachable!("assign-hex-secret has no pattern"),
                 Rule::Pair => unreachable!("pair spans come from crate::pair"),
+                Rule::Literal => unreachable!("literal spans come from `literal_spans`"),
                 Rule::Userinfo => {
                     let scheme_end = captures.get(0).expect("scheme match").end();
                     if let Some((start, end)) = userinfo_secret(text, scheme_end) {
@@ -636,6 +645,7 @@ fn spans(text: &str) -> Vec<Span> {
         }
     }
     pair_spans(text, &mut spans);
+    literal_spans(text, &mut spans);
     // Second pass: keep a hit from the extra key forms only where no other
     // span touches it, so it can add an assign-hex-secret but never change
     // what the live rules redact.
@@ -644,6 +654,45 @@ fn spans(text: &str) -> Vec<Span> {
     // Enclosing spans first; ties retain pem/prefix/bearer/assign precedence.
     spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
     spans
+}
+
+/// The shortest value `--literal-fingerprint` accepts: a shorter one would shred
+/// ordinary text instead of one secret.
+pub const MIN_LITERAL_LEN: usize = 16;
+
+static LITERALS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Give the detector the exact values a one-off cleanup must find, once per
+/// process. Each must be at least [`MIN_LITERAL_LEN`] bytes; the list is never
+/// printed, logged or stored.
+pub fn set_literals(values: Vec<String>) -> Result<(), &'static str> {
+    if values.is_empty() {
+        return Err("no value given");
+    }
+    if values.iter().any(|v| v.len() < MIN_LITERAL_LEN) {
+        return Err("a value is shorter than the 16-byte minimum");
+    }
+    LITERALS
+        .set(values)
+        .map_err(|_| "literal values were already set in this process")
+}
+
+/// `literal` spans: every occurrence of each operator-supplied value, counted
+/// once per occurrence. None unless [`set_literals`] ran.
+fn literal_spans(text: &str, spans: &mut Vec<Span>) {
+    let Some(values) = LITERALS.get() else {
+        return;
+    };
+    for value in values {
+        for (at, _) in text.match_indices(value.as_str()) {
+            spans.push(Span {
+                start: at,
+                end: at + value.len(),
+                finding: finding(Rule::Literal, None, value),
+                counted: true,
+            });
+        }
+    }
 }
 
 /// `pair` spans: each detected value, plus every other occurrence of it in the
@@ -2658,5 +2707,61 @@ mod tests {
             "{kinds:?}"
         );
         no_value(&found, &value, "prefix and userinfo");
+    }
+
+    const LITERAL: &str = "synthetic-literal-value-0001";
+
+    #[test]
+    fn literal_values_are_validated_before_they_are_kept() {
+        assert!(set_literals(vec![]).is_err());
+        assert!(set_literals(vec!["short".to_owned()]).is_err());
+        assert!(set_literals(vec![LITERAL.to_owned(), "x".repeat(15)]).is_err());
+    }
+
+    #[test]
+    fn literal_rule_finds_every_occurrence_by_value_and_never_by_ingest() {
+        // Without values the rule is inert, in every text.
+        let text = format!("a {LITERAL} b\n{{\"k\":\"{LITERAL}\"}}");
+        let (out, found) = redact(&text, &[Rule::Literal]);
+        if LITERALS.get().is_none() {
+            assert_eq!(out, text);
+            assert!(found.is_empty());
+        }
+        let _ = set_literals(vec![LITERAL.to_owned()]);
+        let (out, found) = redact(&text, &[Rule::Literal]);
+        assert!(!out.contains(LITERAL), "{out}");
+        assert_eq!(out.matches("[REDACTED:literal]").count(), 2, "{out}");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|f| f.rule == Rule::Literal));
+        no_value(&found, LITERAL, "literal");
+        let mut json = serde_json::json!({"a": [format!("x {LITERAL}")], "b": LITERAL});
+        let hits = redact_json(&mut json, &[Rule::Literal]);
+        assert_eq!(hits.len(), 2);
+        assert!(!json.to_string().contains(LITERAL));
+        // Not selected: flagged, not replaced.
+        let (out, found) = redact(&text, &[]);
+        assert_eq!(out, text);
+        assert_eq!(found.len(), 2);
+        assert!(!Rule::ALL.contains(&Rule::Literal));
+        assert_eq!(Rule::from_id("literal"), Some(Rule::Literal));
+    }
+
+    #[test]
+    fn a_messaging_token_variable_is_found_by_name() {
+        let value = token("", 40);
+        for text in [
+            format!("CLAUDE_CODE_MESSAGING_TOKEN={value}"),
+            format!("{{\"CLAUDE_CODE_MESSAGING_TOKEN\": \"{value}\"}}"),
+            format!("export CLAUDE_CODE_MESSAGING_TOKEN='{value}'"),
+        ] {
+            let (out, found) = redact(&text, &[Rule::Assign]);
+            assert!(!out.contains(&value), "{out}");
+            assert!(
+                found
+                    .iter()
+                    .any(|f| matches!(f.rule, Rule::Assign | Rule::AssignStrong)),
+                "{text}: {found:?}"
+            );
+        }
     }
 }

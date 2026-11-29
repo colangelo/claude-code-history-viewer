@@ -14,7 +14,7 @@ USAGE:
                                          (machine:<id> or client-reader:<id>), or every one
     hub mirror rebuild                   rebuild the statistics mirror and swap it in
                                          (required after backfill-analytics)
-    hub findings dry-run [--since 7d|<RFC3339>] [--rule ID]... [--expect ROW|SESSION:UUID]... [--batch N] [--fingerprint-key-file PATH]
+    hub findings dry-run [--since 7d|<RFC3339>] [--rule ID]... [--expect ROW|SESSION:UUID]... [--batch N] [--fingerprint-key-file PATH] [--literal-fingerprint]
                                          scan stored messages for credential shapes,
                                          read-only; prints locations and shapes, never values
     hub findings journal-scan [--rule ID]...
@@ -102,13 +102,29 @@ fn dry_run_options(args: &[String]) -> hub::findings::DryRunOptions {
                 ))
             })
     });
-    let rules = flag_values(args, "--rule")
+    let mut rules: Vec<hub::redact::Rule> = flag_values(args, "--rule")
         .iter()
         .map(|r| {
             hub::redact::Rule::from_id(r)
                 .unwrap_or_else(|| usage_error(&format!("unknown --rule {r:?}")))
         })
         .collect();
+    if args.iter().any(|a| a == "--literal-fingerprint") {
+        // The values come on stdin, one per line, never argv (a process list shows argv).
+        let mut input = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
+            .unwrap_or_else(|e| usage_error(&format!("reading stdin: {e}")));
+        let values = input
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        hub::redact::set_literals(values).unwrap_or_else(|e| usage_error(e));
+        if !rules.contains(&hub::redact::Rule::Literal) {
+            rules.push(hub::redact::Rule::Literal);
+        }
+    }
     let expect = flag_values(args, "--expect")
         .iter()
         .map(|e| {

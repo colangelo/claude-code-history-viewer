@@ -679,6 +679,16 @@ hub findings redact   --rule pem --rule prefix --expect <known leak> --max-rows 
 hub findings dry-run  --rule pem --rule prefix                            # expect 0 hits
 ```
 
+**A known, revoked value (`--literal-fingerprint`, cchv-v0.44.3).** For a secret already leaked and revoked that
+no detector shape matches, pass the exact values on stdin (one per line, never argv). The flag adds the `literal`
+rule; each value must be 16 bytes or more. Findings carry no value; add `--fingerprint-key-file` to tell hits apart.
+
+```bash
+printf '%s\n' "$OLD_VALUE" | hub findings dry-run  --literal-fingerprint --expect <known row>
+printf '%s\n' "$OLD_VALUE" | hub findings redact   --literal-fingerprint --expect <known row> --max-rows N
+printf '%s\n' "$OLD_VALUE" | hub findings dry-run  --literal-fingerprint        # expect 0 hits
+```
+
 - **Refusals, all before the first write:** no `--rule`; a missed `--expect`
   (verdict COULD NOT LOOK); more rows than `--max-rows`. `--max-rows` is required:
   it is the row count the operator read from their own dry run, so a scan that grew

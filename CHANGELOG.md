@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.44.3] - 2026-11-29
+
+### Added
+- **`hub findings dry-run|redact --literal-fingerprint`** reads exact values from stdin (never argv) and finds or redacts every occurrence in `raw`, `content` and `search_text` (rule `literal`, 16-byte minimum). It cleans a revoked secret that no detector shape matches (the old mail MCP token, a messaging token value). Not part of ingest or `messages_by_rule_all`. A test pins that `CLAUDE_CODE_MESSAGING_TOKEN` is matched by name by `assign`. (OpenSpec `literal-fingerprint-redaction`, ac/security a1115-08)
+
 ## [0.44.2] - 2026-11-13
 
 ### Fixed
