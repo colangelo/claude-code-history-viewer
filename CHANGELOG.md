@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.1] - 2026-11-30
+
+### Fixed
+- **Journal-health review (security, cchv#114; no P0/P1).**
+  - A recorded pause expires: older than `max_pause_secs` (default 7 days, query-overridable) `/v1/healthz/journal` answers 503 `pause_expired`, so a pause can no longer keep the dead-job check green for good (M1).
+  - The pause reason is served only to a read principal. `POST /v1/journal/ticks` refuses a reason with control, zero-width or bidirectional characters or anything the credential detector flags (400, which also fixes a NUL answering 500), and a `distiller_version` that is not semver-shaped (M2).
+  - An unauthenticated caller gets the verdict, the tick fields and the aggregate counts (`pending_groups`, `client_undistilled`) but no group list, and its `within_days` is clamped to 31. A reader's list leaves out client groups it may not fully see (M3).
+  - A failing group is tried once per drain run, not once per page (M6). The other items are tracked in cchv#115.
+
 ## [0.45.0] - 2026-11-30
 
 ### Added
