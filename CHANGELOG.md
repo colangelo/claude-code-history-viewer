@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.0] - 2026-11-30
+
+### Added
+- **`/v1/healthz/journal` means broken** (OpenSpec `journal-health-means-broken`). A paused distiller is no longer stale: `POST /v1/journal/ticks` accepts `mode = "paused"` with a `reason` (`cchv-distill --pause --reason TEXT`), and while the newest tick is `paused` the check answers 200 with `status: "paused"`, the reason and since when; the next `forward` or `backfill` tick clears it. Throwaway paths (`[journal] exclude_paths`, defaults cover the OS temp roots) cost no model call and never page. Client-class groups count toward `stale` only while some principal can read them, and are reported apart as `client_undistilled`. A forward run drains to empty within `--budget-secs` (default 2700) instead of one batch of 50. Migration `0019_distiller_tick_reason.sql` adds a nullable `reason` column.
+
+### Fixed
+- The distiller's `claude -p` runs without claude.ai connectors, on both routes.
+
 ## [0.44.3] - 2026-11-29
 
 ### Added
