@@ -1,6 +1,6 @@
 ## Why
 
-The Gatus check on `/v1/healthz/journal` (tailnet_cchv-journal) is red so often that nobody treats a red as news: 66 % uptime over 24 h, 87 % over 7 d (infra, 2026-11-04 11:5xZ). The alert has been silenced since August (infra #118). ac asked why the status page "always" shows something cchv and wants it fixed for good. infra measured four causes:
+The Gatus check on `/v1/healthz/journal` (tailnet_cchv-journal) is red so often that nobody treats a red as news: 66 % uptime over 24 h, 87 % over 7 d (infra, 2026-11-04 11:5xZ). The alert has been noisy since August (infra #118). ac asked why the status page "always" shows something cchv and wants it fixed for good. infra measured four causes:
 
 1. **A paused distiller reads as stale.** Under ac's usage brake the distiller job was booted out at 05:00Z; 35 groups of 2026-11-03 then sat pending and the check said `stale`, with no way to say "paused on purpose".
 2. **One batch per run.** A forward run takes at most 50 groups (`limit = 50`). A busy day closes with 50+ groups at once, and the check stays red each morning until several hourly runs have drained it.
@@ -26,5 +26,5 @@ The Gatus check on `/v1/healthz/journal` (tailnet_cchv-journal) is red so often 
 
 - Hub: `crates/hub/src/health.rs`, `crates/hub/src/journal.rs`, `crates/hub/src/config.rs`; migration `0019_distiller_tick_reason.sql` (nullable `reason` column on `distiller_ticks`).
 - Distiller: `scripts/cchv-distill.py` (`--pause`, drain loop, CLI settings/env).
-- Monitoring: no URL change. After the release infra un-silences the Gatus alert (#118) and routes it to cchv.
+- Monitoring: no URL change. After the release infra watches the Gatus alert for a day (it was re-enabled 2026-08-21, #118; an earlier version of this line said silenced, corrected 2026-11-30) and bells cchv when it goes red.
 - Not in scope: granting the distiller a client reader; resuming the distiller (ac's brake).

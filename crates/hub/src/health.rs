@@ -276,7 +276,16 @@ pub struct JournalHealthParams {
     /// the policy in the monitor's config, where it can be tuned without a hub
     /// redeploy (same reasoning as `healthz_ingest`'s `exclude`).
     pub max_tick_age_secs: Option<String>,
+    /// A recorded pause older than this answers 503 `pause_expired` (security M1,
+    /// 2026-11-30): a pause that never ends would keep the dead-job check green
+    /// for good, since the job is booted out for the very pause it records.
+    pub max_pause_secs: Option<String>,
 }
+
+/// Default bound on a recorded pause: seven days.
+const DEFAULT_MAX_PAUSE_SECS: i64 = 7 * 86_400;
+/// The widest `within_days` an unauthenticated caller gets.
+const UNAUTHENTICATED_MAX_WITHIN_DAYS: i32 = 31;
 
 /// One in-window pending `(entry_date, project_path)` group, with its latest
 /// data arrival and whether that arrival is now older than the grace window.
@@ -307,8 +316,9 @@ struct JournalGroupRow {
 
 #[derive(Debug, Serialize)]
 pub struct JournalHealthResponse {
-    /// `ok`, `stale`, `no_tick` (when a tick-age budget is supplied), or
-    /// `paused` while the newest tick records a deliberate pause.
+    /// `ok`, `stale`, `no_tick` (when a tick-age budget is supplied), `paused`
+    /// while the newest tick records a deliberate pause, or `pause_expired` once
+    /// that pause is older than `max_pause_secs` (default seven days).
     pub status: &'static str,
     pub grace_secs: i64,
     pub within_days: i32,
@@ -367,6 +377,9 @@ pub struct JournalHealthResponse {
     /// installed copy matches, so a reader with the repo can name the commit the
     /// copy came from, or show that it matches none.
     pub last_tick_distiller_blob: Option<String>,
+    /// How many in-window groups are pending: the aggregate an unauthenticated
+    /// caller gets in place of the list.
+    pub pending_groups: usize,
     pub groups: Vec<JournalStaleGroup>,
 }
 
@@ -476,6 +489,18 @@ pub async fn healthz_journal(
         .as_deref()
         .map(|raw| parse_positive(Some(raw), "max_tick_age_secs", 0))
         .transpose()?;
+    // An unauthenticated caller may not widen the fold past a month (security
+    // M3/M9): it runs on the shared pool. The response reports the window used.
+    let within_days = if reader.is_none() {
+        within_days.min(UNAUTHENTICATED_MAX_WITHIN_DAYS)
+    } else {
+        within_days
+    };
+    let max_pause_secs = parse_positive(
+        params.max_pause_secs.as_deref(),
+        "max_pause_secs",
+        DEFAULT_MAX_PAUSE_SECS,
+    )?;
     let day_start_hour = crate::journal::DAY_START_HOUR;
 
     // Runtime query (not `query!`): the offline gate has no `.sqlx` metadata for
@@ -615,21 +640,33 @@ pub async fn healthz_journal(
         || !state.client_readers.is_empty();
     let mut any_stale = false;
     let mut client_undistilled = 0;
-    let groups = rows
+    let mut pending_groups = 0;
+    let groups: Vec<JournalStaleGroup> = rows
         .into_iter()
-        .map(|r| {
+        .filter_map(|r| {
             let stale = now - r.latest_arrival > threshold;
             any_stale |= stale && (!r.is_client || client_groups_page);
             client_undistilled += usize::from(r.is_client);
-            JournalStaleGroup {
+            pending_groups += 1;
+            // A client group is listed only to a caller who may see every session
+            // of it (`Visibility::All`); everyone else gets it in the counts alone
+            // (security M3, 2026-11-30).
+            if r.is_client && !r.path_visible {
+                return None;
+            }
+            Some(JournalStaleGroup {
                 entry_date: r.entry_date,
                 project_path: r.path_visible.then_some(r.project_path),
                 latest_arrival: r.latest_arrival,
                 stale,
                 client: r.is_client,
-            }
+            })
         })
         .collect();
+    // The route takes no credential: an unauthenticated caller gets the verdict,
+    // the tick fields and aggregate counts, never the per-group list (security
+    // M3, and L1 before it). A reader gets the groups.
+    let groups: Vec<JournalStaleGroup> = if reader.is_some() { groups } else { Vec::new() };
 
     let last_tick_age_secs = ticks.last_tick_at.map(|t| (now - t).num_seconds());
     // Only a supplied threshold can make tick age a verdict. Absent, every
@@ -643,7 +680,10 @@ pub async fn healthz_journal(
     });
 
     let paused = ticks.last_tick_mode.as_deref() == Some("paused");
-    let status = if paused {
+    let pause_expired = paused && last_tick_age_secs.is_some_and(|age| age > max_pause_secs);
+    let status = if pause_expired {
+        "pause_expired"
+    } else if paused {
         "paused"
     } else if tick_overdue {
         "no_tick"
@@ -668,13 +708,19 @@ pub async fn healthz_journal(
             last_tick_at: ticks.last_tick_at,
             last_tick_age_secs,
             last_tick_mode: ticks.last_tick_mode,
-            paused_reason: if paused { ticks.last_tick_reason } else { None },
+            // The reason is writer-chosen text: a reader only (security M2).
+            paused_reason: if paused && reader.is_some() {
+                ticks.last_tick_reason
+            } else {
+                None
+            },
             paused_since: if paused { ticks.last_tick_at } else { None },
             last_tick_groups_pending: ticks.last_tick_groups_pending,
             ticks_last_24h: ticks.ticks_last_24h,
             max_tick_age_secs,
             hub_version: HUB_VERSION,
             last_tick_distiller_version: ticks.last_tick_distiller_version,
+            pending_groups,
             last_tick_distiller_blob: ticks.last_tick_distiller_blob,
             groups,
         }),

@@ -181,9 +181,12 @@ async fn client_groups_page_only_when_readable() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["client_undistilled"], 1);
         assert_eq!(body["client_groups_page"], !enforce || client_reader);
-        assert_eq!(body["groups"][0]["client"], true);
+        assert_eq!(body["pending_groups"], 1);
         if enforce {
-            assert!(body["groups"][0].get("project_path").is_none());
+            // A client group is counted, never listed, for a caller without client read.
+            assert_eq!(body["groups"], json!([]));
+        } else {
+            assert_eq!(body["groups"][0]["client"], true);
         }
     }
 }
@@ -248,4 +251,84 @@ async fn pause_reason_is_validated_before_recording_any_tick() {
             .status(),
         200
     );
+}
+
+#[tokio::test]
+async fn an_unauthenticated_caller_gets_the_verdict_and_counts_but_no_groups_or_reason() {
+    let hub = TestHub::spawn("").await;
+    hub.seed_stale("/w/synthetic-stale", false).await;
+    let anon = reqwest::Client::new()
+        .get(format!("{}/v1/healthz/journal?within_days=3650", hub.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 503);
+    let body: Value = anon.json().await.unwrap();
+    assert_eq!(body["status"], "stale");
+    assert_eq!(body["pending_groups"], 1);
+    assert_eq!(body["groups"], json!([]));
+    assert_eq!(body["within_days"], 31);
+    hub.tick(json!({"mode": "paused", "groups_pending": 0, "reason": "maintenance"}))
+        .await;
+    let anon: Value = reqwest::Client::new()
+        .get(format!("{}/v1/healthz/journal", hub.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anon["status"], "paused");
+    assert!(anon["paused_reason"].is_null());
+    // A reader still gets the reason.
+    let reader: Value = hub.get("/v1/healthz/journal").await.json().await.unwrap();
+    assert_eq!(reader["paused_reason"], "maintenance");
+}
+
+#[tokio::test]
+async fn a_pause_older_than_max_pause_secs_expires_into_a_503() {
+    let hub = TestHub::spawn("").await;
+    hub.tick(json!({"mode": "paused", "groups_pending": 0, "reason": "maintenance"}))
+        .await;
+    let fresh = hub.get("/v1/healthz/journal").await;
+    assert_eq!(fresh.status(), 200);
+    sqlx::query("UPDATE distiller_ticks SET tick_at = now() - interval '8 days'")
+        .execute(&hub.pool)
+        .await
+        .unwrap();
+    let expired = hub.get("/v1/healthz/journal").await;
+    assert_eq!(expired.status(), 503);
+    let body: Value = expired.json().await.unwrap();
+    assert_eq!(body["status"], "pause_expired");
+    let allowed = hub.get("/v1/healthz/journal?max_pause_secs=1000000").await;
+    assert_eq!(allowed.status(), 200);
+}
+
+#[tokio::test]
+async fn tick_text_that_a_reader_will_see_is_validated() {
+    let hub = TestHub::spawn("").await;
+    // Built at run time and non-periodic, so it is neither a literal secret nor a placeholder.
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let tail: String = (0..36)
+        .map(|i| alphabet[(i * i * 7 + i * 3 + 5) % alphabet.len()] as char)
+        .collect();
+    let token = format!("ghp_{tail}");
+    for payload in [
+        json!({"mode": "paused", "groups_pending": 0, "reason": "line\u{0}break"}),
+        json!({"mode": "paused", "groups_pending": 0, "reason": "zero\u{200b}width"}),
+        json!({"mode": "paused", "groups_pending": 0, "reason": "bidi\u{202e}text"}),
+        json!({"mode": "paused", "groups_pending": 0, "reason": format!("see {token}")}),
+        json!({"mode": "forward", "groups_pending": 0, "distiller_version": "1.2"}),
+        json!({"mode": "forward", "groups_pending": 0, "distiller_version": "x".repeat(40)}),
+        json!({"mode": "forward", "groups_pending": 0, "distiller_version": "1.2.3\nboom"}),
+    ] {
+        let response = hub.tick(payload.clone()).await;
+        assert_eq!(response.status(), 400, "{payload}");
+    }
+    for ok in ["0.45.1", "0.45.1-rc.1"] {
+        let response = hub
+            .tick(json!({"mode": "forward", "groups_pending": 0, "distiller_version": ok}))
+            .await;
+        assert_eq!(response.status(), 200, "{ok}");
+    }
 }

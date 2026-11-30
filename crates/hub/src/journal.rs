@@ -726,6 +726,47 @@ pub struct TickPayload {
     pub reason: Option<String>,
 }
 
+/// A pause reason is free text that a reader may see (security M2, 2026-11-30):
+/// no control, zero-width or bidirectional-override characters, and nothing the
+/// credential detector flags, so a pasted token or error line is refused, not stored.
+fn validate_reason(reason: &str) -> Result<(), HubError> {
+    let bad_char = reason.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    });
+    if bad_char {
+        return Err(HubError::BadRequest(
+            "reason must not contain control, zero-width or bidirectional characters".into(),
+        ));
+    }
+    if !crate::redact::scan(reason).is_empty() {
+        return Err(HubError::BadRequest(
+            "reason looks like it holds a credential; describe the pause without pasting one"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `1.2.3`, with an optional `-suffix` of letters, digits, dots and hyphens, 32 characters at most.
+fn is_semver(s: &str) -> bool {
+    let (core, suffix) = match s.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    s.len() <= 32
+        && parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && suffix.is_none_or(|x| {
+            !x.is_empty()
+                && x.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+}
+
 fn is_git_blob_id(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -771,6 +812,16 @@ pub async fn record_tick(
         return Err(HubError::BadRequest(
             "reason is only allowed for paused mode".into(),
         ));
+    }
+    if let Some(reason) = payload.reason.as_deref() {
+        validate_reason(reason)?;
+    }
+    if let Some(version) = payload.distiller_version.as_deref() {
+        if !is_semver(version) {
+            return Err(HubError::BadRequest(
+                "distiller_version must look like 1.2.3 (digits, dots, an optional -suffix)".into(),
+            ));
+        }
     }
     if payload.groups_pending < 0 {
         return Err(HubError::BadRequest(format!(

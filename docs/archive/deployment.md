@@ -1047,8 +1047,15 @@ chmod 755 "$LIVE"
 #     (Infra, v0.21.1 swap 2026-08-23, thread a04d98a6 — used there and matched.)
 [ "$(shasum -a 256 "$LIVE" | awk '{print $1}')" = "$RELEASE_SHA256" ]
 
-# 5. Re-sign ad-hoc (the kernel rejects the cached signature otherwise).
-codesign --force --sign - "$LIVE"
+# 5. Sign (the kernel rejects the cached signature otherwise). Since 2026-11-30
+#    (macos-setup #114, manager-lab) the standard is `mac-sign`, not ad-hoc:
+#    Apple Development identity, identifier `dev.cchv.hub` (daemon:
+#    `dev.cchv.daemon`). Infra signs the STAGED copy before step 2, as for
+#    v0.45.0, so a keychain prompt cannot leave the hub down; step 4b then hashes
+#    the still-unsigned staged copy and `live == signed copy` is the assertion
+#    after the swap. Exit 2 means refused, nothing signed. The very first signing
+#    on each Mac raises ac's keychain prompt once: announce it to manager-lab.
+/Users/ac/_sync/dev/macos-setup/bin/mac-sign "$STAGED" dev.cchv.hub
 
 # 6. Eyeball the mode before restarting — must read -rwxr-xr-x.
 ls -l "$LIVE"
