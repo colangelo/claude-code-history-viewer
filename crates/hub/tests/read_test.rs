@@ -1091,11 +1091,12 @@ async fn journal_health_names_no_project_without_a_read_credential() {
         let text = resp.text().await.unwrap();
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["status"], "stale", "{token:?}");
-        let groups = body["groups"].as_array().unwrap();
-        assert!(!groups.is_empty(), "{token:?}: groups are still listed");
+        // Review M2 (cchv#114): without a read credential the groups list is
+        // empty; only the aggregate count remains.
+        assert_eq!(body["groups"], serde_json::json!([]), "{token:?}");
         assert!(
-            groups.iter().all(|g| g.get("project_path").is_none()),
-            "{token:?}: no project_path field without a read credential"
+            body["pending_groups"].as_u64().unwrap() >= 1,
+            "{token:?}: the pending count is still public"
         );
         assert!(
             !text.contains(&project),

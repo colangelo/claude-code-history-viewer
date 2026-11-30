@@ -760,7 +760,7 @@ fn is_semver(s: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        && suffix.is_none_or(|x| {
+        && suffix.map_or(true, |x| {
             !x.is_empty()
                 && x.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
