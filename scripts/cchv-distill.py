@@ -1570,6 +1570,37 @@ def run_group(hub: "Hub", group: dict, llm: "LLM", dry_run: bool) -> bool:
         return False
 
 
+def drain_groups(hub: "Hub", groups: list, llm: "LLM", *, dry_run: bool, drain: bool,
+                 from_date: str | None, limit: int, started: float,
+                 budget_secs: float) -> tuple[int, int]:
+    """Run the pending groups; in drain mode keep re-reading pending until it is
+    empty, the budget is spent, or a page makes no progress. A group that failed is
+    tried once per run, not once per page: a poison group stays at the top of every
+    newest-first page (security M6, 2026-11-30). Returns (successes, failures)."""
+    failures = successes = 0
+    attempted: set[tuple[str, str, str]] = set()
+    while groups:
+        batch_successes = fresh = 0
+        for group in groups:
+            key = (str(group.get("entry_date")), str(group.get("project_path")), str(group.get("id")))
+            if key in attempted:
+                continue
+            if drain and time.monotonic() - started >= budget_secs:
+                break
+            attempted.add(key)
+            fresh += 1
+            if run_group(hub, group, llm, dry_run):
+                successes += 1
+                batch_successes += 1
+            else:
+                failures += 1
+        if (not drain or batch_successes == 0 or fresh == 0
+                or time.monotonic() - started >= budget_secs):
+            break
+        groups = hub.pending(from_date, limit)
+    return successes, failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="cchv-distill — journal-entries distiller for the cchv archive hub"
@@ -1700,25 +1731,14 @@ def main() -> int:
         return 0
     log(f"{len(groups)} group(s) pending (from={from_date or 'archive start'}, limit={limit})")
 
-    failures = successes = 0
     drain = not args.backfill and not args.dry_run
-    while groups:
-        batch_successes = 0
-        for group in groups:
-            if drain and time.monotonic() - started >= args.budget_secs:
-                break
-            if run_group(hub, group, llm, args.dry_run):
-                successes += 1
-                batch_successes += 1
-            else:
-                failures += 1
-        if not drain or batch_successes == 0 or time.monotonic() - started >= args.budget_secs:
-            break
-        try:
-            groups = hub.pending(from_date, limit)
-        except requests.RequestException as e:
-            log(f"FATAL: pending query failed: {e}")
-            return 1
+    try:
+        successes, failures = drain_groups(
+            hub, groups, llm, dry_run=args.dry_run, drain=drain, from_date=from_date,
+            limit=limit, started=started, budget_secs=args.budget_secs)
+    except requests.RequestException as e:
+        log(f"FATAL: pending query failed: {e}")
+        return 1
 
     log(f"done: {successes} ok, {failures} failed")
     if ROUTE_COUNTS:

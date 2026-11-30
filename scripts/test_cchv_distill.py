@@ -1926,3 +1926,45 @@ def test_one_malformed_group_does_not_abort_the_run(monkeypatch) -> None:
     assert d.run_group(None, good, None, False) is True
     assert logged == ["ERROR on 2026-10-01: AttributeError"]
     assert "secret-project" not in " ".join(logged)
+
+
+def test_the_drain_tries_a_failing_group_once_per_run(monkeypatch) -> None:
+    """Security M6: a poison group stays at the top of every newest-first page; the
+    drain processes it once, not once per page."""
+    def g(date, path):
+        return {"entry_date": date, "project_path": path}
+
+    pages = [
+        [g("2026-11-01", "/p/poison"), g("2026-10-31", "/p/good1")],
+        [g("2026-11-01", "/p/poison"), g("2026-10-30", "/p/good2")],
+        [g("2026-11-01", "/p/poison")],
+    ]
+    calls: list[str] = []
+
+    class FakeHub:
+        served = 0
+
+        def pending(self, from_date, limit):
+            self.served += 1
+            return pages[self.served]
+
+    monkeypatch.setattr(
+        d, "run_group",
+        lambda hub, group, llm, dry_run: calls.append(group["project_path"]) or group["project_path"] != "/p/poison",
+    )
+    ok, failed = d.drain_groups(FakeHub(), pages[0], None, dry_run=False, drain=True,
+                                from_date=None, limit=50, started=d.time.monotonic(), budget_secs=60)
+    assert calls == ["/p/poison", "/p/good1", "/p/good2"]
+    assert (ok, failed) == (2, 1)
+
+
+def test_a_non_drain_run_reads_one_page_only(monkeypatch) -> None:
+    class FakeHub:
+        def pending(self, *a):
+            raise AssertionError("a backfill or dry run must not re-read pending")
+
+    monkeypatch.setattr(d, "run_group", lambda *a: True)
+    ok, failed = d.drain_groups(FakeHub(), [{"entry_date": "2026-11-01", "project_path": "/p"}], None,
+                                dry_run=False, drain=False, from_date=None, limit=50,
+                                started=d.time.monotonic(), budget_secs=60)
+    assert (ok, failed) == (1, 0)
