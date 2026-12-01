@@ -324,12 +324,23 @@ fn closed_literal_code(value: &str) -> bool {
 }
 
 /// The part of a bare value before a literal backslash escape for newline,
-/// carriage return or tab (the two characters `\` and `n`, say).
+/// carriage return or tab, when that escape is followed by the end of the value
+/// or by the next `KEY=`: the two characters `\` and `n` inside a quoted source
+/// string. Anywhere else they are part of the value, so a real password that
+/// contains them is not cut (security, cchv#119 B2).
 fn bare_value_end(value: &str) -> &str {
     let bytes = value.as_bytes();
     for i in 0..bytes.len().saturating_sub(1) {
         if bytes[i] == b'\\' && matches!(bytes[i + 1], b'n' | b'r' | b't') {
-            return &value[..i];
+            let rest = &value[i + 2..];
+            let next_key = rest.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            });
+            if rest.is_empty() || next_key {
+                return &value[..i];
+            }
         }
     }
     value
@@ -955,9 +966,12 @@ fn only_tool_use_id(line: &serde_json::Map<String, Value>) -> Option<String> {
 pub fn is_reference(value: &str) -> bool {
     static PERCENT_VAR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"%[A-Za-z_][A-Za-z0-9_]*%").expect("percent var pattern"));
-    static ESCAPED_DOLLAR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\\\$[A-Za-z_{(]").expect("escaped dollar pattern"));
+    static ESCAPED_DOLLAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\\\$(?:\{[^}]*\}|\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)(?:$|[^A-Za-z0-9_])")
+            .expect("escaped dollar pattern")
+    });
     ["${", "$(", "{{", "#{"].iter().any(|m| value.contains(m))
+        || value.starts_with("op://") // a 1Password reference (security, cchv#119 A5)
         || PERCENT_VAR.is_match(value)
         || ESCAPED_DOLLAR.is_match(value)
 }
@@ -2263,6 +2277,51 @@ mod tests {
         let plain = format!("NATS_{}={}", "PASSWORD", strong_value());
         let (out, _) = redact(&plain, &[Rule::AssignStrong]);
         assert!(out.contains("[REDACTED:assign-strong]"));
+    }
+
+    #[test]
+    fn a_dollar_in_the_middle_of_a_value_is_not_an_escaped_reference() {
+        // How a real password with a dollar sign is written in a double-quoted
+        // shell string (security, cchv#119 B1): still a strong finding.
+        let real = format!(
+            "export DB_{}={}\\${}",
+            "PASSWORD",
+            synthetic(20, ALPHABET),
+            synthetic(20, ALPHABET)
+        );
+        assert_eq!(strong_hits(&real), 1, "{real}");
+        // At the start, with a name and a non-identifier after it: a reference.
+        let reference = format!("MY_{}=\\${{HOME}}/{}", "TOKEN", synthetic(30, ALPHABET));
+        assert_eq!(strong_hits(&reference), 0);
+        // Start, but no name after the dollar: not a reference.
+        let bare = format!("MY_{}=\\$9{}", "TOKEN", synthetic(40, ALPHABET));
+        assert_eq!(strong_hits(&bare), 1, "{bare}");
+    }
+
+    #[test]
+    fn a_literal_escape_inside_a_real_password_does_not_cut_it() {
+        // security, cchv#119 B2: a backslash and `n` in the middle of a bare
+        // password is part of it; the tail must be redacted with the rest.
+        let tail = synthetic(30, ALPHABET);
+        let real = format!("API_{}=aB3{}\\n{tail}", "TOKEN", synthetic(10, ALPHABET));
+        let (out, _) = redact(&real, &[Rule::AssignStrong]);
+        assert!(
+            out.contains("[REDACTED:assign-strong]") && !out.contains(&tail),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_one_password_reference_is_a_reference_but_op_inside_a_value_is_not() {
+        let reference = format!(
+            "MY_{}=op://vault/{}/credential",
+            "TOKEN",
+            synthetic(40, ALPHABET)
+        );
+        assert_eq!(strong_hits(&reference), 0, "{reference}");
+        assert!(scan(&reference).iter().any(|h| h.reference));
+        let buried = format!("MY_{}=aB3op://{}", "TOKEN", synthetic(40, ALPHABET));
+        assert_eq!(strong_hits(&buried), 1, "{buried}");
     }
 
     #[test]
