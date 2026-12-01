@@ -241,7 +241,13 @@ async fn an_idle_pass_sends_one_empty_heartbeat_batch() {
     let busy = MockHub::default();
     let stats = sync::run_once(&busy, &fx.identity, &mut cp, 500, &[]).await;
     assert!(!stats.heartbeat_sent);
-    assert!(busy.state.lock().unwrap().batches.iter().all(|b| !b.sessions.is_empty()));
+    assert!(busy
+        .state
+        .lock()
+        .unwrap()
+        .batches
+        .iter()
+        .all(|b| !b.sessions.is_empty()));
 
     // The next pass finds nothing changed: exactly one batch, and it is empty.
     let idle = MockHub::default();

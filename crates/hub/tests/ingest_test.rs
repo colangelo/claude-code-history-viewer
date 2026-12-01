@@ -315,7 +315,10 @@ async fn an_empty_heartbeat_batch_is_accepted_and_moves_last_seen() {
         .unwrap();
     // The machine row exists after a first real ingest; age its last_seen.
     let first = sample_batch(hub.machine_id, "sess-hb", vec![]);
-    assert_eq!(post_ingest(&hub, Some(&hub.token), &first).await.status(), 200);
+    assert_eq!(
+        post_ingest(&hub, Some(&hub.token), &first).await.status(),
+        200
+    );
     sqlx::query("UPDATE machines SET last_seen = now() - interval '2 days' WHERE machine_id = $1")
         .bind(hub.machine_id)
         .execute(&pool)

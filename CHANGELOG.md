@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.2] - 2026-12-01
+
+### Added
+- **Idle heartbeat (cchv#118).** A sync pass that delivered no session now sends one empty ingest batch, so an idle machine's `last_seen` keeps moving and `/v1/healthz/ingest` reads "daemon alive" instead of stale forever. No hub change; the hub already accepted the empty batch. Set an idle machine's `stale_after_secs` to about 10800.
+
 ## [0.45.1] - 2026-11-30
 
 ### Fixed
