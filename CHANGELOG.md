@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.3] - 2026-12-01
+
+### Fixed
+- **`assign-strong` false positives (security, cchv#119).** A Rust type path after a secret key (`crate::…`, or a digit-free `Foo::bar`), a backslash-escaped `\$VAR` reference at the start of a value (a dollar in the middle of a real password stays a finding), a bare value ending at a literal `\n`, `\r` or `\t` escape that is followed by the end or the next `KEY=` (inside a password the escape is part of it), an `op://` 1Password reference, and a value starting `SENTINEL-` or `CANARY-` are no longer counted as strong secrets. Each shape has a test with a real strong value beside it. This keeps the `findings-volume` check meaningful.
+
 ## [0.45.2] - 2026-12-01
 
 ### Added
