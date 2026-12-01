@@ -232,6 +232,43 @@ async fn checkpoint_survives_restart_no_redundant_delivery() {
 
 #[tokio::test]
 #[serial]
+async fn an_idle_pass_sends_one_empty_heartbeat_batch() {
+    let fx = fixture();
+    two_message_session(&fx.home);
+    let mut cp = Checkpoint::load(&fx.state_dir);
+
+    // A pass that delivers a session already moves the hub's last_seen: no beat.
+    let busy = MockHub::default();
+    let stats = sync::run_once(&busy, &fx.identity, &mut cp, 500, &[]).await;
+    assert!(!stats.heartbeat_sent);
+    assert!(busy.state.lock().unwrap().batches.iter().all(|b| !b.sessions.is_empty()));
+
+    // The next pass finds nothing changed: exactly one batch, and it is empty.
+    let idle = MockHub::default();
+    let stats = sync::run_once(&idle, &fx.identity, &mut cp, 500, &[]).await;
+    assert_eq!(stats.sessions_synced, 0);
+    assert!(stats.heartbeat_sent);
+    let state = idle.state.lock().unwrap();
+    assert_eq!(state.batches.len(), 1);
+    let beat = &state.batches[0];
+    assert!(beat.projects.is_empty() && beat.sessions.is_empty() && beat.messages.is_empty());
+    assert_eq!(beat.machine.machine_id, fx.identity.machine_id);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_failed_heartbeat_is_not_an_error_of_the_pass() {
+    let fx = fixture();
+    let mut cp = Checkpoint::load(&fx.state_dir);
+    let hub = MockHub::default();
+    hub.fail_next(1);
+    let stats = sync::run_once(&hub, &fx.identity, &mut cp, 500, &[]).await;
+    assert!(!stats.heartbeat_sent);
+    assert_eq!(stats.errors, 0);
+}
+
+#[tokio::test]
+#[serial]
 async fn appended_messages_sync_on_next_pass() {
     let fx = fixture();
     let file = two_message_session(&fx.home);

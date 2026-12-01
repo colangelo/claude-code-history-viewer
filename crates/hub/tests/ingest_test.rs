@@ -308,6 +308,42 @@ async fn uuidless_provider_dedups_by_content_key() {
 }
 
 #[tokio::test]
+async fn an_empty_heartbeat_batch_is_accepted_and_moves_last_seen() {
+    let hub = spawn().await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    // The machine row exists after a first real ingest; age its last_seen.
+    let first = sample_batch(hub.machine_id, "sess-hb", vec![]);
+    assert_eq!(post_ingest(&hub, Some(&hub.token), &first).await.status(), 200);
+    sqlx::query("UPDATE machines SET last_seen = now() - interval '2 days' WHERE machine_id = $1")
+        .bind(hub.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let beat = IngestBatch {
+        machine: first.machine.clone(),
+        projects: vec![],
+        sessions: vec![],
+        messages: vec![],
+    };
+    let resp = post_ingest(&hub, Some(&hub.token), &beat).await;
+    assert_eq!(resp.status(), 200);
+    let body: IngestResponse = resp.json().await.unwrap();
+    assert_eq!(body.messages_inserted, 0);
+
+    let age: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - last_seen)::float8 FROM machines WHERE machine_id = $1",
+    )
+    .bind(hub.machine_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(age < 60.0, "last_seen moved by the heartbeat, age {age}s");
+}
+
+#[tokio::test]
 async fn aggregates_update_on_reingest() {
     let hub = spawn().await;
     // First batch: 1 message.

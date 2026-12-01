@@ -80,6 +80,9 @@ pub struct SyncStats {
     pub digest_misses: usize,
     /// Projects skipped whole because `project_path_exclude` matched them.
     pub projects_path_excluded: usize,
+    /// An empty batch was sent because nothing else was delivered this pass: it
+    /// moves the machine's `last_seen`, so an idle machine reads "daemon alive".
+    pub heartbeat_sent: bool,
     pub errors: usize,
 }
 
@@ -410,6 +413,22 @@ pub async fn run_once_scoped<C: HubClient>(
                 }
                 stats.errors += 1;
             }
+        }
+    }
+    // A pass that delivered no session still tells the hub the daemon is alive:
+    // `machines.last_seen` moves only on an ingest, so an idle machine would
+    // read stale on `/v1/healthz/ingest` for as long as it has no sessions.
+    if stats.sessions_synced == 0 {
+        let beat = IngestBatch {
+            machine,
+            projects: vec![],
+            sessions: vec![],
+            messages: vec![],
+        };
+        let deadline = env_duration_secs("CCHV_INGEST_DEADLINE_SECS", DEFAULT_INGEST_DEADLINE_SECS);
+        match ingest_with_deadline(client, &beat, deadline).await {
+            Ok(_) => stats.heartbeat_sent = true,
+            Err(e) => tracing::warn!(error = %e, "heartbeat ingest failed"),
         }
     }
     stats
