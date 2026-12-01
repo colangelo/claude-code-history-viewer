@@ -187,6 +187,16 @@ fn placeholder_word(value: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// A planted test canary: `SENTINEL-` or `CANARY-` (or `_`) at the very start,
+/// upper case, as the planted-fake convention writes them (security, cchv#119
+/// A4). Only the start of the value: the word inside a longer string hides
+/// nothing.
+fn planted_canary(value: &str) -> bool {
+    ["SENTINEL-", "SENTINEL_", "CANARY-", "CANARY_"]
+        .iter()
+        .any(|p| value.starts_with(p))
+}
+
 pub(crate) fn placeholder(value: &str) -> bool {
     // On the untrimmed value: a spaced value is not the exact word (security E2).
     let word = placeholder_word(value);
@@ -195,6 +205,7 @@ pub(crate) fn placeholder(value: &str) -> bool {
         || word
         || value.starts_with("${{") // CI template: `${{ secrets.GITHUB_TOKEN }}`
         || value.starts_with("***")
+        || planted_canary(value)
         || value
             .get(..3)
             .is_some_and(|s| s.eq_ignore_ascii_case("xxx"))
@@ -261,7 +272,25 @@ fn code_expression(value: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
-    value.contains(['(', ')', '[']) || (value.contains('.') && value.split('.').all(identifier))
+    value.contains(['(', ')', '['])
+        || (value.contains('.') && value.split('.').all(identifier))
+        || rust_path(value, identifier)
+}
+
+/// A Rust path (`crate::config::token`, `Foo::bar`): every `::` segment an
+/// identifier, and either rooted at `crate`, `self` or `super`, or free of
+/// digits. A random secret mixes in digits, so `Zx9kQ::Lm2pR4wT` stays a
+/// candidate (security, cchv#119 A1).
+fn rust_path(value: &str, identifier: impl Fn(&str) -> bool) -> bool {
+    let value = value.trim_end_matches(['(', ')', '`']);
+    let mut segments = value.split("::");
+    let first = segments.next().unwrap_or("");
+    let rest: Vec<&str> = segments.collect();
+    !rest.is_empty()
+        && identifier(first)
+        && rest.iter().all(|s| identifier(s))
+        && (matches!(first, "crate" | "self" | "super")
+            || !value.chars().any(|c| c.is_ascii_digit()))
 }
 
 /// A value that is wholly a bcrypt, argon2 or sha-crypt hash (shadow files,
@@ -292,6 +321,18 @@ fn closed_literal_code(value: &str) -> bool {
         .next()
         .is_some_and(|c| matches!(c, ')' | ']' | '}' | ','))
         && chars.any(|c| c.is_whitespace() || "()[]{}".contains(c))
+}
+
+/// The part of a bare value before a literal backslash escape for newline,
+/// carriage return or tab (the two characters `\` and `n`, say).
+fn bare_value_end(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'\\' && matches!(bytes[i + 1], b'n' | b'r' | b't') {
+            return &value[..i];
+        }
+    }
+    value
 }
 
 /// `bare`: the value was unquoted text, so it may be code rather than a literal.
@@ -564,6 +605,7 @@ fn spans(text: &str) -> Vec<Span> {
     for index in DETECTOR.prefilter.matches(text) {
         let rule = RULES[index];
         for captures in DETECTOR.patterns[index].captures_iter(text) {
+            let mut value_end = None;
             let (value, hit) = match rule {
                 Rule::Pem => {
                     if captures["label"] != captures["end_label"] || pem_without_key(&captures) {
@@ -645,16 +687,24 @@ fn spans(text: &str) -> Vec<Span> {
                     if !bare && closed_literal_code(value.as_str()) {
                         continue;
                     }
-                    let Some(hit) = assignment_finding(&captures["key"], value.as_str(), bare)
-                    else {
+                    // A bare value ends at a literal `\n`, `\r` or `\t` escape: it
+                    // is the next line of a quoted source string, not more of the
+                    // value (security, cchv#119 A3).
+                    let text = if bare {
+                        bare_value_end(value.as_str())
+                    } else {
+                        value.as_str()
+                    };
+                    let Some(hit) = assignment_finding(&captures["key"], text, bare) else {
                         continue;
                     };
+                    value_end = Some(value.start() + text.len());
                     (value, hit)
                 }
             };
             let span = Span {
                 start: value.start(),
-                end: value.end(),
+                end: value_end.unwrap_or_else(|| value.end()),
                 finding: hit,
                 counted: true,
             };
@@ -905,7 +955,11 @@ fn only_tool_use_id(line: &serde_json::Map<String, Value>) -> Option<String> {
 pub fn is_reference(value: &str) -> bool {
     static PERCENT_VAR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"%[A-Za-z_][A-Za-z0-9_]*%").expect("percent var pattern"));
-    ["${", "$(", "{{", "#{"].iter().any(|m| value.contains(m)) || PERCENT_VAR.is_match(value)
+    static ESCAPED_DOLLAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\\$[A-Za-z_{(]").expect("escaped dollar pattern"));
+    ["${", "$(", "{{", "#{"].iter().any(|m| value.contains(m))
+        || PERCENT_VAR.is_match(value)
+        || ESCAPED_DOLLAR.is_match(value)
 }
 
 /// A stand-in for a value: `xxx`, `changeme`, `example`, `dummy`, `redacted`,
@@ -2131,6 +2185,98 @@ mod tests {
         );
         let (out, _) = redact(&placeholder, &[Rule::AssignStrong]);
         assert!(out.contains("[REDACTED:assign-strong]") && !out.contains(tail));
+    }
+
+    // security, cchv#119: four shapes that kept `assign-strong` noisy. Each has
+    // a real strong value beside it, which must still be found.
+    fn strong_hits(text: &str) -> usize {
+        scan(text)
+            .iter()
+            .filter(|h| h.rule == Rule::AssignStrong)
+            .count()
+    }
+
+    #[test]
+    fn a_rust_path_after_a_secret_key_is_code_but_a_random_value_is_not() {
+        let rooted = "program_start_token: crate::auth::token_cache::TokenCache_v2::refresh_all";
+        assert_eq!(strong_hits(rooted), 0, "{rooted}");
+        let typed = "program_start_token: TokenCacheManager::refresh_all_cached_values_now";
+        assert_eq!(strong_hits(typed), 0, "{typed}");
+        // Digits in an unrooted path: a candidate again.
+        let random = format!(
+            "program_start_token: {}::{}",
+            synthetic(
+                20,
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            ),
+            synthetic(
+                20,
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            ),
+        );
+        assert!(
+            random.chars().any(|c| c.is_ascii_digit()),
+            "fixture holds digits"
+        );
+        assert_eq!(strong_hits(&random), 1, "{random}");
+        let real = format!("program_start_token: {}", strong_value());
+        assert_eq!(strong_hits(&real), 1);
+    }
+
+    #[test]
+    fn an_escaped_dollar_reference_is_a_reference_not_a_strong_value() {
+        let tail = synthetic(30, ALPHABET);
+        let reference = format!("MY_{}=\\$HOME/{tail}", "TOKEN");
+        let hits = scan(&reference);
+        assert!(
+            hits.iter().all(|h| h.rule != Rule::AssignStrong),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.reference),
+            "still reported as a reference"
+        );
+        let real = format!("MY_{}={}", "TOKEN", strong_value());
+        assert_eq!(strong_hits(&real), 1);
+    }
+
+    #[test]
+    fn a_bare_value_ends_at_a_literal_newline_escape() {
+        let fixture = format!(
+            "let s = \"\\nNATS_{}=p\\nTASKS_BUCKET={}\";",
+            "PASSWORD",
+            strong_value()
+        );
+        let hits = scan(&fixture);
+        assert!(
+            hits.iter()
+                .all(|h| h.key.as_deref() != Some("NATS_PASSWORD")),
+            "a one-character value before the escape is not a finding"
+        );
+        // The key after the escape is still read as its own assignment.
+        let after = format!("x\\nAPI_{}={}", "TOKEN", strong_value());
+        assert_eq!(
+            strong_hits(&after),
+            1,
+            "a real value after the escape is found"
+        );
+        let plain = format!("NATS_{}={}", "PASSWORD", strong_value());
+        let (out, _) = redact(&plain, &[Rule::AssignStrong]);
+        assert!(out.contains("[REDACTED:assign-strong]"));
+    }
+
+    #[test]
+    fn a_planted_canary_is_a_placeholder_but_the_word_inside_a_value_is_not() {
+        let tail = synthetic(30, ALPHABET);
+        for word in ["SENTINEL-", "SENTINEL_", "CANARY-", "CANARY_"] {
+            let text = format!("MY_{}={word}{tail}", "SECRET");
+            assert_eq!(strong_hits(&text), 0, "{word}");
+        }
+        // Only at the start: the word buried in a real value hides nothing.
+        let buried = format!("MY_{}=aB3-SENTINEL-{}", "SECRET", synthetic(30, ALPHABET));
+        assert_eq!(strong_hits(&buried), 1, "{buried}");
+        let real = format!("MY_{}={}", "SECRET", strong_value());
+        assert_eq!(strong_hits(&real), 1);
     }
 
     #[test]
