@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.4] - 2026-12-03
+
+### Fixed
+- **Journal health no longer goes red every day at the 04:00Z close (cchv#122).** The grace clock of a pending group now starts at its arrival or at the close of its day, whichever is later. A group that landed before its day closed was stale the second the day closed, so `/v1/healthz/journal` answered 503 until the next tick drained it. A distiller that is really stuck still pages `grace_secs` after the close, and `no_tick` covers one that does not run.
+
 ## [0.45.3] - 2026-12-01
 
 ### Fixed
