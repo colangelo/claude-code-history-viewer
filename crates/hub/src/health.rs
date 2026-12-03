@@ -314,6 +314,23 @@ struct JournalGroupRow {
     is_client: bool,
 }
 
+/// The grace clock of a pending group starts when it becomes distillable: at
+/// its arrival, or at the close of its day if that is later. A group that landed
+/// before its day closed is otherwise stale the second the day closes (04:00Z),
+/// and the status page went red every day until the next tick drained it
+/// (cchv#122). A distiller that is really stuck still pages `threshold` after the
+/// close, and `no_tick` covers one that is not running at all.
+fn group_is_stale(
+    now: DateTime<Utc>,
+    latest_arrival: DateTime<Utc>,
+    entry_date: NaiveDate,
+    day_start_hour: i32,
+    threshold: chrono::Duration,
+) -> bool {
+    let closed_at = crate::journal::day_bounds(entry_date, day_start_hour).1;
+    now - latest_arrival.max(closed_at) > threshold
+}
+
 #[derive(Debug, Serialize)]
 pub struct JournalHealthResponse {
     /// `ok`, `stale`, `no_tick` (when a tick-age budget is supplied), `paused`
@@ -644,7 +661,13 @@ pub async fn healthz_journal(
     let groups: Vec<JournalStaleGroup> = rows
         .into_iter()
         .filter_map(|r| {
-            let stale = now - r.latest_arrival > threshold;
+            let stale = group_is_stale(
+                now,
+                r.latest_arrival,
+                r.entry_date,
+                day_start_hour,
+                threshold,
+            );
             any_stale |= stale && (!r.is_client || client_groups_page);
             client_undistilled += usize::from(r.is_client);
             pending_groups += 1;
@@ -1064,5 +1087,23 @@ mod tests {
             let err = parse_non_negative(bad, "max_lag_rows").unwrap_err();
             assert!(matches!(err, HubError::BadRequest(m) if m.contains("max_lag_rows")));
         }
+    }
+
+    #[test]
+    fn grace_runs_from_the_day_close_when_the_group_arrived_before_it() {
+        use chrono::TimeZone;
+        let utc = |h, m| chrono::Utc.with_ymd_and_hms(2026, 12, 3, h, m, 0).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(); // closes 2026-12-03 04:00Z
+        let grace = chrono::Duration::seconds(7200);
+        let arrived = utc(1, 0); // before the close, so older than grace by 04:05
+                                 // Just after the close: not stale, though the arrival is 3 h 5 min old.
+        assert!(!group_is_stale(utc(4, 5), arrived, day, 4, grace));
+        // Two hours after the close: still on the line.
+        assert!(!group_is_stale(utc(6, 0), arrived, day, 4, grace));
+        // Past grace since the close: a stuck distiller pages.
+        assert!(group_is_stale(utc(6, 1), arrived, day, 4, grace));
+        // A group that arrived after the close counts from its arrival.
+        assert!(!group_is_stale(utc(7, 0), utc(5, 30), day, 4, grace));
+        assert!(group_is_stale(utc(7, 31), utc(5, 30), day, 4, grace));
     }
 }
