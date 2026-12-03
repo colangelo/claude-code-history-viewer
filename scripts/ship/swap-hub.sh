@@ -15,10 +15,12 @@ case "${1:-}" in
 swap)
   ver=${2:?version}; S="$ST/cchv-v$ver-local"; STAGED="$S/cchv-hub-$ver-aarch64-apple-darwin"
   want=$(awk '{print $1}' "$STAGED.sha256"); [ "$(shasum -a 256 "$STAGED" | awk '{print $1}')" = "$want" ] || { echo "staged digest mismatch"; exit 1; }
-  /Users/ac/_sync/dev/macos-setup/bin/mac-sign "$STAGED" dev.cchv.hub || { echo "mac-sign refused, nothing swapped"; exit 2; }
+  # Sign a COPY: the staged file must keep the digest of the published asset (the GitHub release and its .sha256).
+  SIGNED="$STAGED.signed"; cp "$STAGED" "$SIGNED"
+  /Users/ac/_sync/dev/macos-setup/bin/mac-sign "$SIGNED" dev.cchv.hub || { echo "mac-sign refused, nothing swapped"; exit 2; }
   BK="$ST/cchv-hub-preswap-$(date +%Y%m%d-%H%M)"; cp "$LIVE" "$BK" && echo "backup $BK"
   rm "$LIVE"; [ ! -e "$LIVE" ] || exit 1
-  cp "$STAGED" "$LIVE"; chmod 755 "$LIVE"; cmp -s "$STAGED" "$LIVE" || { echo "live != signed copy"; exit 1; }
+  cp "$SIGNED" "$LIVE"; chmod 755 "$LIVE"; cmp -s "$SIGNED" "$LIVE" || { echo "live != signed copy"; exit 1; }
   restart; probe "$ver" ;;
 rollback)
   BK=$(ls -t "$ST"/cchv-hub-preswap-* | head -1); [ -n "$BK" ] || { echo "no backup"; exit 1; }
