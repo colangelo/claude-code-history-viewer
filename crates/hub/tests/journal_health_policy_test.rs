@@ -80,14 +80,14 @@ impl TestHub {
                 "projects": [{"provider": "claude", "project_path": path, "name": "synthetic"}],
                 "sessions": [{"provider": "claude", "session_id": session_id, "project_path": path}],
                 "messages": [{"provider": "claude", "session_id": session_id,
-                    "message_key": "one", "seq": 0, "timestamp": (Utc::now() - Duration::days(1)).to_rfc3339(),
+                    "message_key": "one", "seq": 0, "timestamp": (Utc::now() - Duration::days(3)).to_rfc3339(),
                     "type": "user", "role": "user", "content": [{"type": "text", "text": "synthetic work"}],
                     "raw": {}}]
             }))
             .send().await.unwrap();
         assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
         sqlx::query(
-            "UPDATE messages SET created_at = now() - interval '3 hours' WHERE machine_id = $1",
+            "UPDATE messages SET created_at = now() - interval '3 days' WHERE machine_id = $1",
         )
         .bind(self.machine_id)
         .execute(&self.pool)

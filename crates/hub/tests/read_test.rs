@@ -1064,8 +1064,9 @@ async fn journal_health_stale_closed_day_pages() {
     let hub = spawn().await;
     let pool = connect_pool().await;
     let project = format!("/w/jh-stale-{}", hub.hostname);
-    // Closed, in-window day whose data arrived 3h ago (> the default 2h grace).
-    seed_day(&hub, &pool, &project, "1 day", "3 hours").await;
+    // Closed, in-window day: data arrived 3 days ago and the day closed 2 days
+    // ago, both far past the default 2h grace whatever the time of day is.
+    seed_day(&hub, &pool, &project, "3 days", "3 days").await;
 
     let resp = get(&hub, "/v1/healthz/journal", &[], Some(&hub.token)).await;
     // A stale group forces the whole endpoint to 503 regardless of other data.
@@ -1083,7 +1084,7 @@ async fn journal_health_names_no_project_without_a_read_credential() {
     let hub = spawn().await;
     let pool = connect_pool().await;
     let project = format!("/w/jh-anon-{}", hub.hostname);
-    seed_day(&hub, &pool, &project, "1 day", "3 hours").await;
+    seed_day(&hub, &pool, &project, "3 days", "3 days").await;
 
     for token in [None, Some("tok-not-a-real-token")] {
         let resp = get(&hub, "/v1/healthz/journal", &[], token).await;
@@ -1225,42 +1226,45 @@ async fn journal_health_rejects_bad_params() {
     }
 }
 
-/// Grace is measured from each group's **arrival**, never from its day's close.
+/// Grace runs from the **later** of a group's arrival and its day's close
+/// (cchv#122, 2026-12-03; it used to run from the arrival alone).
 ///
-/// Two groups on the *same* closed logical day, one whose data arrived 3 h ago
-/// and one whose data just landed: only the first is stale. If grace ran from
-/// the close they would share a verdict, since they share a close.
+/// Before: a group that landed more than `grace_secs` before its day closed was
+/// stale the second the day closed, so the status page went red every day at
+/// 04:00Z until the next distiller tick drained it. That was written down as
+/// accepted ("a day close is never a net drain"), and ac's rule of 2026-12-02
+/// (a red on the status page is fixed or retuned, a standing red is not allowed)
+/// ends the acceptance. After: a freshly closed day is pending but within grace;
+/// a distiller that is really stuck pages `grace_secs` after the close, and
+/// `no_tick` covers one that does not run. The close-relative cases are in the
+/// `group_is_stale` unit test, with fixed clocks; this test uses days that
+/// closed long ago, so it does not depend on the time of day it runs.
 ///
-/// The consequence is the one worth remembering, because it has been re-derived
-/// wrongly twice: **a day close is never a net drain of this check.** The close
-/// retires whatever aged out of `within_days`, and simultaneously admits a whole
-/// new day's groups — every one of which whose data landed more than
-/// `grace_secs` before the close is stale on arrival, with no grace left to run.
-/// Only a distiller tick clears this endpoint; the clock never does, so a 503
-/// carries no wall-clock recovery time.
+/// Two groups on the same long-closed day: one arrived 3 days ago (stale), one
+/// whose data just landed (arrival is later than the close, and recent, so it is
+/// within grace).
 #[tokio::test]
-async fn journal_health_grace_runs_from_arrival_not_from_the_day_close() {
+async fn journal_health_grace_runs_from_the_later_of_arrival_and_close() {
     let old = spawn().await;
     let fresh = spawn().await;
     let pool = connect_pool().await;
     let old_project = format!("/w/jh-close-old-{}", old.hostname);
     let fresh_project = format!("/w/jh-close-fresh-{}", fresh.hostname);
 
-    // Same closed logical day for both; only the arrival differs.
-    seed_day(&old, &pool, &old_project, "1 day", "3 hours").await;
-    seed_day(&fresh, &pool, &fresh_project, "1 day", "1 minute").await;
+    seed_day(&old, &pool, &old_project, "3 days", "3 days").await;
+    seed_day(&fresh, &pool, &fresh_project, "3 days", "1 minute").await;
 
     let resp = get(&old, "/v1/healthz/journal", &[], Some(&old.token)).await;
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
         find_group(&body, &old_project)["stale"],
         Value::Bool(true),
-        "arrival older than grace is stale the moment its day closes"
+        "arrival and close both older than grace: stale"
     );
     assert_eq!(
         find_group(&body, &fresh_project)["stale"],
         Value::Bool(false),
-        "same close, fresh arrival — so the close is not what grace measures"
+        "arrival within grace: not stale although the day closed long ago"
     );
     assert_eq!(
         find_group(&body, &old_project)["entry_date"],
